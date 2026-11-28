@@ -93,3 +93,8 @@ MAX_BUSQUEDAS_POR_EJECUCION = int(os.getenv("MAX_BUSQUEDAS_POR_EJECUCION", "20")
 BUSQUEDA_PERIODO_DEFECTO = os.getenv("BUSQUEDA_PERIODO_DEFECTO", "w")
 FRECUENCIA_BUSQUEDA_DIAS = int(os.getenv("FRECUENCIA_BUSQUEDA_DIAS", "7"))
 SERPER_USD_POR_1000 = os.getenv("SERPER_USD_POR_1000", "1.00")
+SERPER_ACTIVO = os.getenv("SERPER_ACTIVO", "False").lower() == "true"
+TERMINOS_FILTRO = os.getenv(
+    "TERMINOS_FILTRO",
+    "suicid|se quito la vida|quitarse la vida|autoeliminacion|autoinfligid|atento contra su vida|atentar contra su vida",
+).split("|")

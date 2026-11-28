@@ -2,6 +2,7 @@ import hashlib
 import ipaddress
 import socket
 import time
+import unicodedata
 from datetime import date
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
@@ -117,11 +118,10 @@ class Descargador:
             self.robots[origen] = permiso
         return self.robots[origen].can_fetch(AGENTE, url)
 
-    def extraer(self, articulo):
-        dominio = articulo.medio.dominio
-        if not articulo.medio.activo:
+    def leer(self, url, medio):
+        dominio = medio.dominio
+        if not medio.activo:
             raise ErrorArticulo("medio_inactivo")
-        url = articulo.url
         for _ in range(6):
             if not self.permitido(url, dominio):
                 raise ErrorArticulo("robots")
@@ -129,15 +129,13 @@ class Descargador:
             if isinstance(contenido, str):
                 url = contenido
                 continue
-            if estado == 200:
-                break
-            if 500 <= estado < 600:
-                raise ErrorArticulo("http_5xx", temporal=True)
-            if 400 <= estado < 500:
-                raise ErrorArticulo("http_4xx")
-            raise ErrorArticulo("http_inesperado")
-        else:
-            raise ErrorArticulo("redirecciones")
+            return estado, contenido, url
+        raise ErrorArticulo("redirecciones")
+
+    def extraer(self, articulo):
+        estado, contenido, _ = self.leer(articulo.url, articulo.medio)
+        if estado != 200:
+            raise error_http(estado)
 
         texto = trafilatura.extract(contenido, include_comments=False, include_tables=False)
         if not texto:
@@ -150,22 +148,45 @@ class Descargador:
         return texto, fecha
 
 
+def error_http(estado):
+    if 500 <= estado < 600:
+        return ErrorArticulo("http_5xx", temporal=True)
+    if 400 <= estado < 500:
+        return ErrorArticulo("http_4xx")
+    return ErrorArticulo("http_inesperado")
+
+
+def normalizar_texto(texto):
+    return "".join(
+        letra for letra in unicodedata.normalize("NFD", texto.casefold()) if not unicodedata.combining(letra)
+    )
+
+
+def coincide(texto):
+    texto = " ".join(normalizar_texto(texto).split())
+    return any(normalizar_texto(termino.strip()) in texto
+               for termino in settings.TERMINOS_FILTRO if termino.strip())
+
+
 def huella(texto):
     return hashlib.sha256(texto.encode("utf-8")).hexdigest()
 
 
-def descargar(descargador, textos=None, limite=None):
+def descargar(descargador, textos=None, limite=None, *, ids=None, preextraidos=None):
     maximo = max(0, settings.MAX_ARTICULOS_POR_EJECUCION)
     if limite is not None:
         maximo = max(0, min(maximo, limite))
-    pendientes = Articulo.objects.filter(estado=Articulo.Estado.PENDIENTE).select_related(
-        "medio"
-    ).order_by("pk")[:maximo]
-    resumen = {"descargados": 0, "duplicados": 0, "errores_descarga": 0}
+    pendientes = Articulo.objects.filter(estado=Articulo.Estado.PENDIENTE).select_related("medio")
+    if ids is not None:
+        pendientes = pendientes.filter(pk__in=ids)
+    pendientes = pendientes.order_by("pk")[:maximo]
+    resumen = {"descargados": 0, "duplicados": 0, "errores_descarga": 0, "sin_coincidencia": 0}
     for articulo in pendientes:
         filtro = Articulo.objects.filter(pk=articulo.pk, estado=Articulo.Estado.PENDIENTE)
         try:
-            texto, fecha = descargador.extraer(articulo)
+            datos = preextraidos.pop(articulo.url, None) if preextraidos is not None else None
+            texto, fecha = datos if datos is not None else descargador.extraer(articulo)
+            fecha = articulo.fecha_publicacion or fecha
         except ErrorArticulo as error:
             resumen["errores_descarga"] += registrar_error(articulo, filtro, error.codigo, error.temporal)
             continue
@@ -178,7 +199,12 @@ def descargar(descargador, textos=None, limite=None):
             continue
 
         hash_texto = huella(texto)
-        if marcar_duplicado(articulo, filtro, hash_texto, fecha_publicacion=fecha):
+        if not coincide(texto):
+            resumen["sin_coincidencia"] += filtro.update(
+                hash_texto=hash_texto, fecha_publicacion=fecha,
+                estado=Articulo.Estado.SIN_COINCIDENCIA, ultimo_error="", proximo_intento=None,
+            )
+        elif marcar_duplicado(articulo, filtro, hash_texto, fecha_publicacion=fecha):
             resumen["duplicados"] += 1
         elif filtro.update(
             hash_texto=hash_texto, fecha_publicacion=fecha, estado=Articulo.Estado.DESCARGADO,

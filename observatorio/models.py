@@ -1,3 +1,5 @@
+import re
+
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
 from django.db import models, transaction
@@ -43,6 +45,54 @@ class Medio(models.Model):
         return self.nombre
 
 
+class FuenteListado(models.Model):
+    class Tipo(models.TextChoices):
+        HTML = "html"
+        RSS = "rss"
+        WORDPRESS_API = "wordpress_api"
+
+    medio = models.ForeignKey(Medio, on_delete=models.CASCADE)
+    activa = models.BooleanField(default=True)
+    tipo = models.CharField(max_length=13, choices=Tipo.choices)
+    url_listado = models.URLField(max_length=700)
+    patron_paginacion = models.CharField(max_length=700, blank=True)
+    patron_articulo = models.CharField(max_length=400)
+    max_paginas_diario = models.PositiveIntegerField(default=3, validators=[MinValueValidator(1)])
+    max_paginas_historico = models.PositiveIntegerField(default=50, validators=[MinValueValidator(1)])
+    ultima_lectura = models.DateTimeField(null=True, blank=True)
+    ultimo_estado = models.CharField(max_length=40, blank=True)
+    avance_historico = models.JSONField(default=dict, blank=True)
+
+    def clean(self):
+        from .fuentes import pertenece, url_y_dominio
+
+        errores = {}
+        try:
+            re.compile(self.patron_articulo)
+        except re.error:
+            errores["patron_articulo"] = "Introduce una expresión regular válida."
+        for campo in ("url_listado", "patron_paginacion"):
+            url = getattr(self, campo)
+            if campo == "patron_paginacion" and not url:
+                continue
+            if campo == "patron_paginacion":
+                if "{n}" not in url or "{" in url.replace("{n}", "") or "}" in url.replace("{n}", ""):
+                    errores[campo] = "Usa {n} como marcador de página."
+                    continue
+                url = url.replace("{n}", "2")
+            try:
+                _, host = url_y_dominio(url)
+                if self.medio_id and not pertenece(host, self.medio.dominio):
+                    raise ValueError
+            except ValueError:
+                errores[campo] = "Introduce una URL HTTP o HTTPS del dominio del medio."
+        if errores:
+            raise ValidationError(errores)
+
+    def __str__(self):
+        return self.url_listado
+
+
 class ConsultaBusqueda(models.Model):
     texto = models.CharField(max_length=500, unique=True)
     medio = models.ForeignKey(Medio, null=True, blank=True, on_delete=models.SET_NULL)
@@ -62,6 +112,7 @@ class Articulo(models.Model):
         DESCARTADO = "descartado"
         ERROR = "error"
         DUPLICADO = "duplicado"
+        SIN_COINCIDENCIA = "sin_coincidencia"
 
     url = models.URLField(max_length=700, unique=True)
     medio = models.ForeignKey(Medio, on_delete=models.PROTECT)
@@ -74,7 +125,7 @@ class Articulo(models.Model):
     intentos = models.PositiveSmallIntegerField(default=0)
     ultimo_error = models.CharField(max_length=40, blank=True)
     proximo_intento = models.DateTimeField(null=True, blank=True)
-    estado = models.CharField(max_length=12, choices=Estado.choices, default=Estado.PENDIENTE)
+    estado = models.CharField(max_length=16, choices=Estado.choices, default=Estado.PENDIENTE)
     es_relevante = models.BooleanField(default=False)
     tipo_nota = models.CharField(max_length=20, choices=opciones(TIPOS), default="otro")
     cumple_pautas_oms = models.BooleanField(null=True, blank=True)

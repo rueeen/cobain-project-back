@@ -2,21 +2,26 @@ from collections.abc import Mapping
 from tempfile import TemporaryFile
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.management.base import CommandError
 from django.db.models import Count
 from django.http import FileResponse
 from django.utils import timezone
+import requests
 from rest_framework import generics, serializers
 from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .articulos import ErrorArticulo
 from .busqueda import PERIODOS, construir_tbs
 from .estadisticas import estadisticas
 from .excel import generar_excel, nombre_excel
+from .fuentes import Descargador
+from .lectores import leer_pagina
 from .models import (
     SECTORES, SEXOS, TRAMOS, AliasCategoria, Articulo, RegistroBusqueda,
-    Caso, DatoOficialDEIS, EjecucionPipeline, Medio, resolver_alias,
+    Caso, DatoOficialDEIS, EjecucionPipeline, FuenteListado, Medio, resolver_alias,
 )
 from .pipeline import ejecutar_pipeline
 
@@ -95,9 +100,11 @@ class Articulos(generics.ListAPIView):
     pagination_class = None
 
     def get_queryset(self):
-        return Articulo.objects.filter(**filtros(FiltroArticulos, self.request)).select_related(
-            "medio"
-        ).order_by("-fecha_publicacion", "pk")
+        criterios = filtros(FiltroArticulos, self.request)
+        articulos = Articulo.objects.filter(**criterios)
+        if "estado" not in criterios:
+            articulos = articulos.exclude(estado=Articulo.Estado.SIN_COINCIDENCIA)
+        return articulos.select_related("medio").order_by("-fecha_publicacion", "pk")
 
 
 class Medios(generics.ListCreateAPIView):
@@ -120,6 +127,9 @@ class Resumen(APIView):
         return Response({
             "casos": Caso.objects.count(),
             "articulos_analizados": Articulo.objects.filter(estado=Articulo.Estado.ANALIZADO).count(),
+            "articulos_sin_coincidencia": Articulo.objects.filter(
+                estado=Articulo.Estado.SIN_COINCIDENCIA,
+            ).count(),
             "articulos_duplicados": Articulo.objects.filter(estado=Articulo.Estado.DUPLICADO).count(),
             "pendientes_reintento": Articulo.objects.filter(
                 estado=Articulo.Estado.ERROR, proximo_intento__isnull=False,
@@ -172,6 +182,60 @@ class Pipeline(APIView):
             return Response(ejecutar_pipeline(limite=2, limite_articulos=10, **opciones))
         except CommandError as error:
             return Response({"detail": str(error)}, status=503)
+
+
+class FuenteListadoSerializer(serializers.ModelSerializer):
+    medio_nombre = serializers.CharField(source="medio.nombre", read_only=True)
+
+    class Meta:
+        model = FuenteListado
+        fields = ("id", "medio", "medio_nombre", "activa", "tipo", "url_listado", "patron_paginacion",
+                  "patron_articulo", "max_paginas_diario", "max_paginas_historico",
+                  "ultima_lectura", "ultimo_estado")
+        read_only_fields = ("ultima_lectura", "ultimo_estado")
+
+    def validate(self, attrs):
+        campos = ("medio", "url_listado", "patron_paginacion", "patron_articulo")
+        valores = {campo: getattr(self.instance, campo) for campo in campos} if self.instance else {}
+        valores.update(attrs)
+        try:
+            FuenteListado(**valores).clean()
+        except ValidationError as error:
+            raise serializers.ValidationError(error.message_dict) from error
+        return attrs
+
+
+class Fuentes(generics.ListCreateAPIView):
+    permission_classes = (IsAdminUser,)
+    serializer_class = FuenteListadoSerializer
+    queryset = FuenteListado.objects.select_related("medio").order_by("pk")
+
+
+class FuenteDetalle(generics.UpdateAPIView):
+    permission_classes = (IsAdminUser,)
+    serializer_class = FuenteListadoSerializer
+    queryset = FuenteListado.objects.select_related("medio")
+    http_method_names = ["patch", "options"]
+
+
+class ProbarFuente(generics.GenericAPIView):
+    permission_classes = (IsAdminUser,)
+    queryset = FuenteListado.objects.select_related("medio")
+
+    def post(self, request, *args, **kwargs):
+        fuente = self.get_object()
+        try:
+            notas, encontradas = leer_pagina(Descargador(), fuente)
+        except (OSError, ValueError, requests.RequestException) as error:
+            codigo = error.codigo if isinstance(error, ErrorArticulo) else "error_lectura"
+            return Response({"estado": codigo}, status=422)
+        existentes = set(Articulo.objects.filter(url__in=[url for url, _ in notas])
+                         .values_list("url", flat=True))
+        return Response({
+            "urls_encontradas": encontradas, "urls_coincidentes": len(notas),
+            "urls_nuevas": sum(url not in existentes for url, _ in notas),
+            "ejemplos": [url for url, _ in notas[:5]],
+        })
 
 
 class BusquedaSerializer(serializers.ModelSerializer):

@@ -62,12 +62,6 @@ def preparar_enlaces(resultados, medios, resolver):
         ruta = unquote(urlsplit(url).path).lower()
         return next((medio for medio in medios if acepta(medio, host, ruta)), None)
 
-    def es_editorial(url):
-        try:
-            return medio_del_enlace(*url_publicable(url)) is not None
-        except ValueError:
-            return False
-
     for resultado in resultados:
         enlace = resultado.get("link") if isinstance(resultado, dict) else None
         if not isinstance(enlace, str):
@@ -76,7 +70,7 @@ def preparar_enlaces(resultados, medios, resolver):
         try:
             redireccion = es_redireccion_google(enlace)
             if redireccion:
-                enlace = resolver.resolver(enlace, es_editorial)
+                enlace = resolver.resolver(enlace)
                 if not enlace:
                     contadores["urls_no_resueltas"] += 1
                     continue
@@ -183,7 +177,7 @@ def buscar(limite=None, periodo=None, desde=None, hasta=None, pagina=1, *,
     plan = planificar_consultas(consultas, tbs, rotacion, resumen)
     medios = sorted(Medio.objects.filter(activo=True), key=lambda medio: -len(medio.dominio))
     with requests.Session() as sesion:
-        resolver = ResolverGoogle(sesion)
+        resolver = ResolverGoogle()
         for consulta, tbs in plan:
             fuentes = [consulta.medio] if consulta.medio else medios
             for numero in range(pagina, pagina + max_paginas):
