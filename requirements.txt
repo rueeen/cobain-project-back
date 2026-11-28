@@ -1,0 +1,9 @@
+Django>=5.2,<6
+djangorestframework>=3.16,<4
+djangorestframework-simplejwt>=5.5,<6
+django-cors-headers>=4.7,<5
+python-dotenv>=1.1,<2
+requests>=2.32,<3
+trafilatura>=2,<3
+anthropic>=0.50,<1
+xlsxwriter>=3.2,<4

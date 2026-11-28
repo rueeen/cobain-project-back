@@ -1,0 +1,19 @@
+from django.contrib import admin
+from django.urls import path
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+
+from observatorio import api
+
+urlpatterns = [
+    path("admin/", admin.site.urls),
+    path("api/token/", TokenObtainPairView.as_view(), name="token"),
+    path("api/token/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
+    path("api/resumen/", api.Resumen.as_view(), name="resumen"),
+    path("api/estadisticas/", api.Estadisticas.as_view(), name="estadisticas"),
+    path("api/casos/", api.Casos.as_view(), name="casos"),
+    path("api/articulos/", api.Articulos.as_view(), name="articulos"),
+    path("api/medios/", api.Medios.as_view(), name="medios"),
+    path("api/medios/<int:pk>/", api.MedioDetalle.as_view(), name="medio_detalle"),
+    path("api/pipeline/ejecutar/", api.Pipeline.as_view(), name="ejecutar_pipeline"),
+    path("api/exportar/excel/", api.Excel.as_view(), name="exportar_excel"),
+]

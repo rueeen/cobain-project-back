@@ -1,0 +1,115 @@
+# Observatorio de prevención del suicidio de Arica
+
+Backend Django y Django REST Framework para analizar la cobertura de prensa, compararla con las defunciones oficiales del DEIS y generar informes Excel. Requiere Python 3.11 o posterior. El repositorio contiene el backend.
+
+## Desarrollo local
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+python manage.py migrate
+python manage.py sembrar_consultas
+python manage.py createsuperuser
+python manage.py runserver
+```
+
+Ajusta `.env` con los hosts y orígenes del frontend correspondientes. El entorno local usa SQLite. Define una clave propia con `python -c 'from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())'`. El admin está en `/admin/`.
+
+```bash
+python manage.py check
+python manage.py test
+```
+
+Las pruebas simulan Serper y Anthropic y usan una base de datos temporal. No requieren claves ni conexión con esos servicios.
+
+## Ingesta y privacidad
+
+Completa `SERPER_API_KEY` y `ANTHROPIC_API_KEY` en `.env` antes de ejecutar el pipeline. Configura `ANTHROPIC_MODEL` con un modelo disponible en tu cuenta que admita llamadas a herramientas. La plantilla incluye el identificador solicitado.
+
+```bash
+python manage.py pipeline_completo
+```
+
+`sembrar_consultas` es idempotente. Cada búsqueda usa Serper, crea pendientes para medios activos y registra los intentos para el resumen mensual. El máximo se controla con `MAX_BUSQUEDAS_POR_EJECUCION` y se puede reducir por ejecución con `--limite 5`. El pipeline registra el resultado de cada fase y presenta errores en sus contadores. Los artículos con estado `error` se pueden reintentar devolviéndolos a `pendiente` en el admin tras revisar la causa.
+
+Comandos individuales, en orden:
+
+```bash
+python manage.py buscar_noticias --limite 5
+python manage.py descargar_articulos
+python manage.py analizar_con_claude
+python manage.py deduplicar_casos
+python manage.py exportar_excel
+```
+
+- Los títulos son etiquetas genéricas. Solo se guardan enlaces con rutas formadas por segmentos neutros e identificadores numéricos, o un parámetro numérico `p`. Se omiten los enlaces cuyos slugs pueden contener datos personales. El contador `urls_omitidas` permite medir cuánto limita la cobertura esta decisión.
+- La descarga respeta `robots.txt` y conserva metadatos y la huella SHA-256. El pipeline mantiene el texto en memoria y lo envía a Anthropic para extraer los campos autorizados. El proveedor recibe el texto fuente, que podría contener datos personales. Evalúa el tratamiento y la retención del proveedor antes de usar fuentes reales.
+- Si se ejecutan descarga y análisis por separado, el análisis vuelve a descargar el texto y comprueba la huella. Si cambió, el artículo pasa a `error`. El código CIE-10 se conserva cuando la fuente lo indica explícitamente. API y Excel exportan únicamente el alias. Solo los superusuarios gestionan los rangos en el admin.
+- La deduplicación usa fecha, edad, sexo y sector conocido y requiere medios distintos. Conserva el caso con mayor confianza. La API y el Excel incluyen filas individuales con características demográficas, por lo que su acceso requiere usuarios autorizados y los informes deben manejarse como información de acceso restringido.
+
+## Datos oficiales del DEIS
+
+Descarga los microdatos de **Defunciones** desde el [portal de Datos Abiertos del DEIS](https://deis.minsal.cl/#datosabiertos). Usa los archivos de defunciones y el diccionario de datos del período correspondiente. Importa archivos con **años completos**. Cada importación reemplaza, en una transacción, los agregados existentes de Arica para todos los años presentes en ese archivo.
+
+```bash
+python manage.py importar_deis ruta/defunciones.csv
+python manage.py importar_deis ruta/defunciones.csv --encoding latin-1 --delimitador ';'
+```
+
+El CSV por defecto es UTF-8 con o sin BOM y separador punto y coma. El diccionario `COLUMNAS` al inicio de `observatorio/management/commands/importar_deis.py` permite adaptar estos encabezados al archivo descargado:
+
+| Columna | Contenido |
+| --- | --- |
+| `ANO_DEF` | Año de defunción |
+| `COMUNA_RESIDENCIA` | Código de comuna de residencia. Arica corresponde a `15101` |
+| `SEXO` | `1` masculino, `2` femenino u otros valores para desconocido |
+| `EDAD_CANT` | Cantidad de unidades de edad |
+| `EDAD_TIPO` | `1` años, `2` meses, `3` días, `4` horas. Contrasta con el diccionario del archivo |
+| `DIAG1` | Causa básica CIE-10, con o sin subcategoría decimal |
+
+La importación guarda solo los conteos por año, sexo, tramo etario y grupo permitido. Una ausencia de agregado DEIS aparece como `null` en la comparación anual. La prensa se refiere al lugar del evento y esta serie oficial, a la comuna de residencia. Los datos de prensa subestiman los casos reales. La referencia oficial es el DEIS.
+
+## API
+
+Envía el token de acceso en la cabecera `Authorization: Bearer <access>`. El login recibe `username` y `password`. La renovación recibe `refresh`. Los endpoints de datos requieren JWT.
+
+| Método | Ruta | Acceso y filtros |
+| --- | --- | --- |
+| POST | `/api/token/` | Credenciales del usuario |
+| POST | `/api/token/refresh/` | Token de renovación |
+| GET | `/api/resumen/` | Totales, última ejecución y consultas Serper del mes |
+| GET | `/api/estadisticas/` | `anio`, `sexo`, `tramo`. Con filtros, las notas por medio corresponden a los casos asociados |
+| GET | `/api/casos/` | `anio`, `sexo`, `tramo`, `sector`. Sin paginación |
+| GET | `/api/articulos/` | `estado`, `medio` (ID). Sin paginación |
+| GET, POST | `/api/medios/` | Solo staff |
+| PATCH | `/api/medios/<id>/` | Solo staff |
+| POST | `/api/pipeline/ejecutar/` | Solo staff. Ejecución síncrona, hasta cinco búsquedas o el máximo configurado si es menor |
+| GET | `/api/exportar/excel/` | Descarga del informe XLSX |
+
+El porcentaje OMS usa como denominador las notas analizadas con evaluación disponible. El Excel incluye Casos, Articulos, DEIS, Resumen e Instrucciones. Las hojas de datos usan tablas nativas de Excel. El resumen incluye gráficos para series con datos. Puedes insertar una tabla dinámica desde `TablaCasos` y actualizarla desde Excel al modificar el origen.
+
+## Despliegue en PythonAnywhere
+
+La cuenta gratuita restringe el acceso a internet a una lista blanca. Para descargar artículos de medios fuera de esa lista se necesita un plan pagado. Comprueba el acceso a los dominios de los medios, `google.serper.dev` y `api.anthropic.com` antes de programar el pipeline.
+
+1. Coloca el checkout en `~/observatorio-arica-back`, crea el virtualenv en `.venv` con la versión elegida de Python y ejecuta `pip install -r requirements-mysql.txt` desde él.
+2. En el panel **Databases**, crea la base MySQL. En `.env`, configura `DB_ENGINE=mysql`, `DB_NAME` con el nombre completo de la base, y `DB_USER`, `DB_PASSWORD` y `DB_HOST` con los datos del panel. Define `DEBUG=False`, una `SECRET_KEY` propia, el dominio real en `ALLOWED_HOSTS` y el origen HTTPS del frontend en `CORS_ALLOWED_ORIGINS`.
+3. Ejecuta `python manage.py migrate`, `python manage.py createsuperuser`, `python manage.py sembrar_consultas` y `python manage.py collectstatic --noinput` con el virtualenv activo.
+4. En **Web**, configura el virtualenv en `/home/TU_USUARIO/observatorio-arica-back/.venv` y asigna `/static/` a `/home/TU_USUARIO/observatorio-arica-back/staticfiles`. Habilita HTTPS y configura el archivo WSGI del panel así, sustituyendo `TU_USUARIO`:
+
+   ```python
+   import sys
+
+   sys.path.insert(0, "/home/TU_USUARIO/observatorio-arica-back")
+   from config.wsgi import application
+   ```
+
+5. Recarga la app. En **Tasks**, crea una Scheduled Task diaria. Usa el ejecutable del virtualenv para que el comando funcione sin una sesión interactiva:
+
+   ```bash
+   cd ~/observatorio-arica-back && .venv/bin/python manage.py pipeline_completo
+   ```
+
+   Revisa el log de la tarea y el resumen del pipeline después de la primera ejecución.
