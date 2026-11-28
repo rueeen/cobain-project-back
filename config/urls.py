@@ -3,10 +3,11 @@ from django.urls import path
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from observatorio import api
+from observatorio.tokens import TokenObservatorioSerializer
 
 urlpatterns = [
     path("admin/", admin.site.urls),
-    path("api/token/", TokenObtainPairView.as_view(), name="token"),
+    path("api/token/", TokenObtainPairView.as_view(serializer_class=TokenObservatorioSerializer), name="token"),
     path("api/token/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
     path("api/resumen/", api.Resumen.as_view(), name="resumen"),
     path("api/estadisticas/", api.Estadisticas.as_view(), name="estadisticas"),

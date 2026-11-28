@@ -1,14 +1,14 @@
 import hashlib
 import ipaddress
-import re
 import socket
 import time
 from datetime import date
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
 import requests
 import trafilatura
+from django.conf import settings
 
 from .models import Articulo
 
@@ -30,24 +30,18 @@ def url_y_dominio(url):
     return limpia, partes.hostname.lower().rstrip(".")
 
 
-# Solo se conservan rutas sin títulos libres, nombres ni parámetros de rastreo.
-RUTA_NEUTRA = re.compile(
-    r"(?:[0-9]{1,7}|notas?|noticias?|articulos?|arica|policial|regional|"
-    r"(?:nota|noticia|articulo)-[0-9]{1,7})(?:\.html?)?", re.IGNORECASE
-)
-
-
 def url_publicable(url):
     limpia, host = url_y_dominio(url)
     partes = urlsplit(limpia)
-    segmentos = partes.path.strip("/").split("/") if partes.path.strip("/") else []
-    if any(not RUTA_NEUTRA.fullmatch(segmento) for segmento in segmentos):
-        raise ValueError("La ruta contiene texto sin revisar.")
+    ruta = unquote(partes.path).strip("/")
+    secciones_no_editoriales = {"tag", "tags", "buscar", "search", "categoria", "autor"}
+    if secciones_no_editoriales.intersection(segmento.lower() for segmento in ruta.split("/")):
+        raise ValueError("La ruta no corresponde a una noticia.")
     parametros = dict(parse_qsl(urlsplit(url).query, max_num_fields=32))
     identificador = parametros.get("p", "")
-    if re.fullmatch(r"[0-9]{1,7}", identificador):
+    if identificador.isascii() and identificador.isdecimal() and len(identificador) <= 7:
         limpia = partes._replace(query=f"p={identificador}").geturl()
-    elif not any(re.search(r"[0-9]", segmento) for segmento in segmentos):
+    elif not ruta:
         raise ValueError("La ruta no identifica una nota.")
     if len(limpia) > 700:
         raise ValueError("URL demasiado larga.")
@@ -140,8 +134,13 @@ def huella(texto):
     return hashlib.sha256(texto.encode("utf-8")).hexdigest()
 
 
-def descargar(descargador, textos=None):
-    pendientes = Articulo.objects.filter(estado=Articulo.Estado.PENDIENTE).select_related("medio")
+def descargar(descargador, textos=None, limite=None):
+    maximo = max(0, settings.MAX_ARTICULOS_POR_EJECUCION)
+    if limite is not None:
+        maximo = max(0, min(maximo, limite))
+    pendientes = Articulo.objects.filter(estado=Articulo.Estado.PENDIENTE).select_related(
+        "medio"
+    ).order_by("pk")[:maximo]
     resumen = {"descargados": 0, "errores_descarga": 0}
     for articulo in pendientes.iterator():
         try:
