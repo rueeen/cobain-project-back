@@ -26,7 +26,7 @@ Las pruebas simulan Serper y Anthropic y usan una base de datos temporal. No req
 
 ## Ingesta y privacidad
 
-Tras actualizar una instalación existente, ejecuta `python manage.py migrate` y luego `python manage.py sembrar_consultas` para activar las consultas combinadas. La migración conserva las llamadas Serper históricas en el contador mensual. Esas filas carecen del detalle de la consulta. También normaliza URLs existentes y reúne las fuentes de los casos.
+Tras actualizar una instalación existente, ejecuta `python manage.py migrate` y luego `python manage.py sembrar_consultas` para activar las consultas por término. La migración conserva las llamadas Serper históricas en el contador mensual. Esas filas carecen del detalle de la consulta. También normaliza URLs existentes y reúne las fuentes de los casos.
 
 Completa `SERPER_API_KEY` y `ANTHROPIC_API_KEY` en `.env` antes de ejecutar el pipeline. Configura `ANTHROPIC_MODEL` con un modelo disponible en tu cuenta que admita llamadas a herramientas. La plantilla incluye el identificador solicitado.
 
@@ -34,7 +34,7 @@ Completa `SERPER_API_KEY` y `ANTHROPIC_API_KEY` en `.env` antes de ejecutar el p
 python manage.py pipeline_completo
 ```
 
-`sembrar_consultas` es idempotente. Cada medio activo tiene una consulta combinada con términos unidos por `OR`. La siembra desactiva las consultas antiguas de un término y conserva su historial. Cada llamada a Serper queda registrada con sus resultados y su estado. El máximo se controla con `MAX_BUSQUEDAS_POR_EJECUCION` y se puede reducir por ejecución con `--limite 5`. `MAX_ARTICULOS_POR_EJECUCION` limita el procesamiento a 30 artículos por defecto y también se aplica al comando de descarga. El pipeline da prioridad a los artículos ya descargados y usa el cupo restante para los pendientes. La tarea diaria usa los valores de `.env`. La ejecución manual por API admite hasta 2 búsquedas y 10 artículos, respetando cualquier límite inferior configurado. El pipeline registra el resultado de cada fase y presenta errores en sus contadores. Los errores temporales se reintentan después de 1, 6 y 24 horas. Los errores permanentes quedan para revisión en el admin. Se conserva solo un código de error.
+`sembrar_consultas` es idempotente. La siembra crea una consulta simple por término y medio activo. Las consultas combinadas se desactivan y conservan su historial. Cada llamada a Serper queda registrada con sus resultados y su estado. El máximo se controla con `MAX_BUSQUEDAS_POR_EJECUCION` y se puede reducir por ejecución con `--limite 5`. `MAX_ARTICULOS_POR_EJECUCION` limita el procesamiento a 30 artículos por defecto y también se aplica al comando de descarga. El pipeline da prioridad a los artículos ya descargados y usa el cupo restante para los pendientes. La tarea diaria usa los valores de `.env`. La ejecución manual por API admite hasta 2 búsquedas y 10 artículos, respetando cualquier límite inferior configurado. El pipeline registra el resultado de cada fase y presenta errores en sus contadores. Los errores temporales se reintentan después de 1, 6 y 24 horas. Los errores permanentes quedan para revisión en el admin. Se conserva solo un código de error.
 
 Comandos individuales, en orden:
 
@@ -74,17 +74,27 @@ El 28 de noviembre de 2026 se intentó consultar `robots.txt` en los 12 dominios
 
 ## Fechas y consumo de búsquedas
 
-El pipeline diario usa `BUSQUEDA_PERIODO_DEFECTO=w` (última semana) si no recibe fechas explícitas. Puedes usar `--periodo d|w|m|y` para día, semana, mes o año, o indicar ambas fechas `--desde` y `--hasta`. `buscar_noticias` también acepta `--pagina`.
+La tarea diaria rota las consultas con `FRECUENCIA_BUSQUEDA_DIAS=7`. Ejecuta las que nunca tuvieron éxito o cuyo último éxito ocurrió hace siete días o más, hasta `MAX_BUSQUEDAS_POR_EJECUCION`. Usa un rango exacto con dos días de solapamiento desde el último éxito, o los últimos 30 días en la primera búsqueda. Con 48 consultas, el promedio esperado una vez repartida la rotación es de unas **7 llamadas diarias o 210 al mes**. Las primeras ejecuciones pueden concentrar más consultas.
 
-El consumo diario es aproximadamente **una búsqueda por medio activo**, hasta `MAX_BUSQUEDAS_POR_EJECUCION`. Con los 12 medios iniciales activos y los valores predeterminados se esperan 12 llamadas diarias. Si un rango fijo ya tiene una página registrada con éxito, se omite. Las búsquedas relativas pueden repetirse.
+Puedes usar `--periodo d|w|m|y` para día, semana, mes o año, o pasar `--desde` y `--hasta` para saltar la rotación y aplicar el mismo filtro a las consultas activas, dentro del límite configurado. `buscar_noticias` también admite `--pagina`. `BUSQUEDA_PERIODO_DEFECTO=w` solo aplica a la ejecución manual por API sin filtros. Las páginas de rango fijo ya completadas se omiten; las relativas pueden repetirse.
+
+Las redirecciones de Google se resuelven antes de validar el medio y su sección. El resumen distingue `urls_redireccion_resueltas`, `urls_no_resueltas`, `urls_fuera_de_medio` y `urls_invalidas`. En una red con acceso restringido, habilita `google.com` y `www.google.com` si necesitas resolver enlaces codificados.
 
 ### Carga histórica
 
+El comando muestra el máximo de llamadas como rangos × consultas activas × páginas, los registros que se omitirán y el costo restante aproximado según `SERPER_USD_POR_1000`. Por defecto usa tramos anuales y hasta tres páginas. Admite `--tramo mensual|trimestral|anual`; con 48 consultas, 28 trimestres y dos páginas, el máximo sería de 2.688 llamadas. Añade `--medios` y `--terminos` para acotar la carga.
+
+Añade `--confirmar` para usar la API. El límite diario de búsquedas no se aplica a esta operación. Cada tanda aplica `MAX_ARTICULOS_POR_EJECUCION` a la cola y pide otra página solo si la anterior devolvió 10 resultados y creó al menos un artículo. Repite el comando con los mismos filtros para reanudar. Las páginas exitosas se omiten y la cola pendiente sigue procesándose.
+
+Prueba manual con claves configuradas y una base sin ese rango registrado:
+
 ```bash
-python manage.py carga_historica --desde 2020-01-01 --hasta 2026-11-30 --tramo trimestral --max-paginas 2
+python manage.py sembrar_consultas
+python manage.py carga_historica --desde 2025-01-01 --hasta 2025-12-31 --medios biobiochile.cl --terminos suicidio
+python manage.py carga_historica --desde 2025-01-01 --hasta 2025-12-31 --medios biobiochile.cl --terminos suicidio --confirmar
 ```
 
-El comando estima el máximo de llamadas como rangos × consultas activas × páginas y muestra cuántas ya están registradas. Admite tramos `mensual`, `trimestral` y `anual`. Añade `--confirmar` para ejecutar la carga desde la consola. El límite diario de búsquedas no se aplica a esta operación. Cada tanda aplica `MAX_ARTICULOS_POR_EJECUCION` a la cola de artículos. Pide otra página solo si la anterior devolvió 10 resultados y creó al menos un artículo. Para reanudar, repite el comando con las mismas fechas y tramo. Se omiten las páginas exitosas y se sigue procesando la cola pendiente, que puede requerir ejecuciones adicionales si supera el cupo de una tanda.
+La estimación para este filtro es de hasta tres llamadas. En la ejecución confirmada, revisa `articulos_nuevos` y el contador de redirecciones resueltas. Los resultados dependen del índice de Serper y de los artículos ya registrados.
 
 ## Datos oficiales del DEIS
 
@@ -123,7 +133,7 @@ Envía el token de acceso en la cabecera `Authorization: Bearer <access>`. El lo
 | GET, POST | `/api/medios/` | Solo staff |
 | PATCH | `/api/medios/<id>/` | Solo staff |
 | POST | `/api/pipeline/ejecutar/` | Solo staff. Hasta 2 búsquedas y 10 artículos, sujeto a límites inferiores en `.env`. Acepta `{"periodo":"w"}` o `{"desde":"2026-01-01","hasta":"2026-03-31"}`, hasta 366 días y sin fechas futuras. Sin body usa el periodo predeterminado |
-| GET | `/api/busquedas/` | Solo staff. Últimas 100 llamadas Serper con consulta, medio, filtro, página y resultado |
+| GET | `/api/busquedas/` | Solo staff. Últimas 100 llamadas Serper con consulta, término, medio, filtro, página, resultado y contadores de redirecciones |
 | GET | `/api/exportar/excel/` | Descarga del informe XLSX |
 
 El porcentaje OMS usa como denominador las notas analizadas con evaluación disponible. El Excel incluye Casos, Articulos, DEIS, Resumen e Instrucciones. Las hojas de datos usan tablas nativas de Excel. El resumen incluye gráficos para series con datos. Puedes insertar una tabla dinámica desde `TablaCasos` y actualizarla desde Excel al modificar el origen.

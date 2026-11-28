@@ -22,7 +22,7 @@ TERMINOS = ("suicidio", "se quitó la vida", "autoeliminación", "muerte autoinf
 
 
 class Command(BaseCommand):
-    help = "Siembra los medios iniciales y una consulta combinada por medio activo."
+    help = "Siembra los medios iniciales y una consulta por término y medio activo."
 
     @transaction.atomic
     def handle(self, *args, **options):
@@ -35,23 +35,36 @@ class Command(BaseCommand):
                            if valor and not getattr(medio, campo)}
                 Medio.objects.filter(pk=medio.pk).update(**cambios)
 
-        terminos = " OR ".join(f'"{termino}"' if " " in termino else termino for termino in TERMINOS)
         total = 0
-        anteriores = set(TERMINOS) | {
-            "suicidio", "se quitó la vida", "autoeliminación", "muerte autoinfligida",
-        }
         for medio in Medio.objects.all():
+            sitio = medio.dominio + medio.ruta.rstrip("/")
+            textos = {}
+            for termino in TERMINOS:
+                frase = f'"{termino}"' if " " in termino else termino
+                textos[termino] = f"{frase} Arica site:{sitio}"
             ConsultaBusqueda.objects.filter(
-                texto__in=[f"{termino} Arica site:{medio.dominio}" for termino in anteriores]
+                texto__startswith="(", texto__contains=" OR ", texto__endswith=f" Arica site:{sitio}",
             ).update(activa=False, medio=medio)
-            texto = f"({terminos}) Arica site:{medio.dominio}{medio.ruta.rstrip('/')}"
             ConsultaBusqueda.objects.filter(
-                medio=medio, texto__startswith="(", texto__contains=") Arica site:"
-            ).exclude(texto=texto).update(activa=False)
-            if medio.activo:
-                consulta, creada = ConsultaBusqueda.objects.get_or_create(texto=texto, defaults={"medio": medio})
-                if consulta.medio_id != medio.pk:
-                    consulta.medio = medio
-                    consulta.save(update_fields=["medio"])
+                medio=medio, texto__startswith="(", texto__contains=" OR ",
+            ).update(activa=False)
+            ConsultaBusqueda.objects.filter(
+                medio=medio, termino__in=TERMINOS,
+            ).exclude(texto__in=textos.values()).update(activa=False)
+            if not medio.activo:
+                continue
+            for termino, texto in textos.items():
+                # Conserva el historial al reactivar una consulta de la siembra anterior.
+                variantes = {f"{termino} Arica site:{medio.dominio}", f"{termino} Arica site:{sitio}"}
+                ConsultaBusqueda.objects.filter(texto__in=variantes).exclude(texto=texto).update(
+                    activa=False, medio=medio, termino=termino,
+                )
+                consulta, creada = ConsultaBusqueda.objects.get_or_create(
+                    texto=texto, defaults={"medio": medio, "termino": termino},
+                )
+                if not creada and (consulta.medio_id != medio.pk or consulta.termino != termino):
+                    ConsultaBusqueda.objects.filter(pk=consulta.pk).update(
+                        medio=medio, termino=termino, activa=True,
+                    )
                 total += creada
         self.stdout.write(f"Consultas creadas: {total}")

@@ -1,4 +1,7 @@
 from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
+
+from django.conf import settings
 
 from django.core.management.base import BaseCommand, CommandError
 
@@ -30,8 +33,10 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--desde", type=date.fromisoformat, required=True)
         parser.add_argument("--hasta", type=date.fromisoformat, required=True)
-        parser.add_argument("--tramo", choices=MESES_POR_TRAMO, default="trimestral")
-        parser.add_argument("--max-paginas", type=int, default=2)
+        parser.add_argument("--tramo", choices=MESES_POR_TRAMO, default="anual")
+        parser.add_argument("--max-paginas", type=int, default=3)
+        parser.add_argument("--medios", nargs="+", metavar="DOMINIO")
+        parser.add_argument("--terminos", nargs="+", metavar="TERMINO")
         parser.add_argument("--confirmar", action="store_true")
 
     def handle(self, *args, **options):
@@ -40,21 +45,37 @@ class Command(BaseCommand):
         if desde > hasta or paginas < 1:
             raise CommandError("Revisa el orden de las fechas y usa al menos una página.")
         tandas = list(rangos(desde, hasta, MESES_POR_TRAMO[options["tramo"]]))
-        consultas = list(consultas_activas().values_list("pk", flat=True))
+        seleccion = consultas_activas()
+        if options["medios"]:
+            seleccion = seleccion.filter(medio__dominio__in=[dominio.lower() for dominio in options["medios"]])
+        if options["terminos"]:
+            seleccion = seleccion.filter(termino__in=options["terminos"])
+        consultas = list(seleccion.values_list("pk", flat=True))
         filtros = {construir_tbs(desde=inicio, hasta=fin) for inicio, fin in tandas}
         omitidas = RegistroBusqueda.objects.filter(
             consulta_id__in=consultas, tbs__in=filtros, pagina__gte=1, pagina__lte=paginas, estado_http=200,
         ).order_by().values("consulta_id", "tbs", "pagina").distinct().count()
         total = len(tandas) * len(consultas) * paginas
+        try:
+            tarifa = Decimal(str(settings.SERPER_USD_POR_1000))
+            if not tarifa.is_finite() or tarifa < 0:
+                raise InvalidOperation
+        except InvalidOperation as error:
+            raise CommandError("SERPER_USD_POR_1000 debe ser un número no negativo.") from error
+        costo = Decimal(total - omitidas) * tarifa / 1000
         self.stdout.write(
             f"{len(tandas)} rangos × {len(consultas)} consultas × {paginas} páginas = "
-            f"{total} consultas máximas. Registradas: {omitidas}. Restantes como máximo: {total - omitidas}."
+            f"{total} consultas máximas. Registradas: {omitidas}. Restantes como máximo: {total - omitidas}. "
+            f"Costo estimado restante: USD {costo:.3f}."
         )
-        if not options["confirmar"]:
+        if not options["confirmar"] or not consultas:
             return
         for indice, (inicio, fin) in enumerate(tandas, 1):
-            resumen = ejecutar_pipeline(desde=inicio, hasta=fin, max_paginas=paginas, todas=True)
+            resumen = ejecutar_pipeline(
+                desde=inicio, hasta=fin, max_paginas=paginas, todas=True, consulta_ids=consultas,
+            )
             self.stdout.write(
                 f"Rango {indice}/{len(tandas)} · consultas {resumen['consultas_serper']} · "
-                f"nuevos {resumen['articulos_nuevos']} · omitidas {resumen['consultas_omitidas']}"
+                f"articulos_nuevos {resumen['articulos_nuevos']} · omitidas {resumen['consultas_omitidas']} · "
+                f"redirecciones resueltas {resumen['urls_redireccion_resueltas']}"
             )

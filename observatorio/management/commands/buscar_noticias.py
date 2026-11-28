@@ -2,9 +2,7 @@ import json
 
 from django.core.management.base import BaseCommand
 
-from observatorio.busqueda import argumentos_fecha
-
-from observatorio.busqueda import buscar
+from observatorio.busqueda import argumentos_fecha, buscar
 
 
 class Command(BaseCommand):
@@ -17,4 +15,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         filtros = {campo: options[campo] for campo in ("periodo", "desde", "hasta", "pagina")}
-        self.stdout.write(json.dumps(buscar(options["limite"], **filtros), ensure_ascii=False))
+        resumen = buscar(options["limite"], **filtros)
+        if resumen.get("mensaje"):
+            self.stdout.write(resumen["mensaje"])
+        self.stdout.write(json.dumps(resumen, ensure_ascii=False))

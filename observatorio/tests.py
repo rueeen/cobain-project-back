@@ -284,6 +284,7 @@ class PipelineManualTest(TestCase):
     @patch("observatorio.busqueda.requests.Session.post")
     def test_limita_busquedas_y_comparte_cupo_con_descargas_previas(self, post, extraer, analizar):
         call_command("sembrar_consultas", stdout=StringIO())
+        ConsultaBusqueda.objects.exclude(medio__dominio="soychile.cl").update(activa=False)
         post.return_value.status_code = 200
         post.return_value.json.return_value = {"organic": [
             {"link": f"https://soychile.cl/arica/nota-{i}"} for i in range(12)
@@ -368,17 +369,28 @@ class BusquedaTest(TestCase):
         post.assert_not_called()
 
     def test_siembra_idempotente_reemplaza_consulta_antigua(self):
-        Medio.objects.get_or_create(dominio="soychile.cl", defaults={"nombre": "Nombre propio"})
-        antigua = ConsultaBusqueda.objects.create(texto="suicidio Arica site:soychile.cl")
+        self.consulta.delete()
+        self.medio.delete()
+        medio = Medio.objects.create(dominio="soychile.cl", nombre="Nombre propio")
+        antigua = ConsultaBusqueda.objects.create(
+            texto="(suicidio OR autoeliminación) Arica site:soychile.cl/arica", medio=medio,
+        )
+        anterior_simple = ConsultaBusqueda.objects.create(
+            texto="suicidio Arica site:biobiochile.cl", activa=False,
+        )
         for _ in range(2):
             call_command("sembrar_consultas", stdout=StringIO())
         antigua.refresh_from_db()
+        anterior_simple.refresh_from_db()
         self.assertFalse(antigua.activa)
-        self.assertEqual(ConsultaBusqueda.objects.filter(activa=True, medio__dominio="soychile.cl").count(), 1)
-        nueva = ConsultaBusqueda.objects.get(activa=True, medio__dominio="soychile.cl")
-        self.assertIn('OR "se quitó la vida"', nueva.texto)
-        self.assertTrue(nueva.texto.endswith("site:soychile.cl/arica"))
-        self.assertEqual(nueva.medio.nombre, "Nombre propio")
+        self.assertTrue(anterior_simple.activa)
+        self.assertEqual(anterior_simple.termino, "suicidio")
+        activas = ConsultaBusqueda.objects.filter(activa=True)
+        self.assertEqual(activas.count(), 48)
+        self.assertFalse(activas.filter(texto__contains=" OR ").exists())
+        consulta = activas.get(termino="se quitó la vida", medio=medio)
+        self.assertEqual(consulta.texto, '"se quitó la vida" Arica site:soychile.cl/arica')
+        self.assertEqual(consulta.medio.nombre, "Nombre propio")
 
 
 class ReintentosTest(TestCase):
@@ -443,3 +455,123 @@ class PipelineFechasTest(TestCase):
         self.assertIsNone(respuesta.data[1]["consulta"])
         self.api.force_authenticate(user=get_user_model().objects.create_user(username="lectora"))
         self.assertEqual(self.api.get("/api/busquedas/").status_code, 403)
+
+
+@override_settings(SERPER_API_KEY="simulada", FRECUENCIA_BUSQUEDA_DIAS=7)
+class RotacionTest(TestCase):
+    @patch("observatorio.busqueda.requests.Session.post")
+    def test_solo_ejecuta_consultas_vencidas_segun_exitos(self, post):
+        ahora = datetime(2026, 11, 28, 16, tzinfo=UTC)
+        reciente = ConsultaBusqueda.objects.create(texto="Reciente")
+        vencida = ConsultaBusqueda.objects.create(texto="Vencida")
+        nueva = ConsultaBusqueda.objects.create(texto="Nueva")
+        for consulta, dias, estado in ((reciente, 6, 200), (vencida, 7, 200), (vencida, 1, 503)):
+            registro = RegistroBusqueda.objects.create(consulta=consulta, estado_http=estado)
+            RegistroBusqueda.objects.filter(pk=registro.pk).update(fecha=ahora - timedelta(days=dias))
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"organic": []}
+        with patch("django.utils.timezone.now", return_value=ahora):
+            salida = StringIO()
+            call_command("pipeline_completo", stdout=salida)
+            self.assertIn('"consultas_pendientes_hoy": 2', salida.getvalue())
+            filtros = {c.kwargs["json"]["q"]: c.kwargs["json"]["tbs"] for c in post.call_args_list}
+            self.assertEqual(filtros, {
+                nueva.texto: "cdr:1,cd_min:10/29/2026,cd_max:11/28/2026",
+                vencida.texto: "cdr:1,cd_min:11/19/2026,cd_max:11/28/2026",
+            })
+            post.reset_mock()
+            salida = StringIO()
+            call_command("pipeline_completo", stdout=salida)
+            self.assertIn('"consultas_pendientes_hoy": 0', salida.getvalue())
+            self.assertIn('"estado": "completado"', salida.getvalue())
+            self.assertIn("No hay consultas programadas para hoy.", salida.getvalue())
+            post.assert_not_called()
+
+    def test_avisa_y_registra_estado_sin_consultas(self):
+        from .models import EjecucionPipeline
+
+        for comando in ("buscar_noticias", "pipeline_completo"):
+            salida = StringIO()
+            call_command(comando, stdout=salida)
+            self.assertIn("No hay consultas activas. Ejecuta: python manage.py sembrar_consultas",
+                          salida.getvalue())
+        self.assertEqual(EjecucionPipeline.objects.get().estado, "sin_consultas")
+
+
+@override_settings(SERPER_API_KEY="simulada")
+class RedireccionesTest(TestCase):
+    @patch("observatorio.redirecciones.time.sleep")
+    @patch("observatorio.busqueda.requests.Session.get")
+    @patch("observatorio.busqueda.requests.Session.post")
+    def test_resuelve_registra_y_descarta_google_y_destinos_ajenos(self, post, get, pausa):
+        medio = Medio.objects.create(nombre="Medio", dominio="medio.cl", ruta="/arica")
+        consulta = ConsultaBusqueda.objects.create(texto="Consulta", medio=medio, termino="suicidio")
+        enlaces = (
+            "https://www.google.com/goto?url=CAESuno",
+            "https://www.google.com/goto?url=CAESdos",
+            "https://www.google.com/goto?url=CAEStres",
+            "https://google.com/url?q=https%3A%2F%2Fmedio.cl%2Farica%2Fdirecto",
+            "https://medio.cl/otra/nota",
+            "https://medio.cl/tag/etiqueta",
+        )
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"organic": [{"link": url} for url in enlaces]}
+        respuestas = iter((
+            {"Location": "https://www.medio.cl/arica/nota.html"},
+            {},
+            {"Location": "http://otro.cl/nota.html"},
+        ))
+        get.side_effect = lambda *args, **kwargs: patch_context(next(respuestas))
+        resumen = buscar()
+        self.assertEqual(resumen["articulos_nuevos"], 2)
+        self.assertEqual(resumen["urls_redireccion_resueltas"], 2)
+        self.assertEqual(resumen["urls_no_resueltas"], 1)
+        self.assertEqual(resumen["urls_fuera_de_medio"], 2)
+        self.assertEqual(resumen["urls_invalidas"], 1)
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(pausa.call_count, 2)
+        self.assertEqual({c.args[0] for c in get.call_args_list}, set(enlaces[:3]))
+        self.assertTrue(all(not c.kwargs["allow_redirects"] and c.kwargs["timeout"] == 10
+                            for c in get.call_args_list))
+        self.assertEqual(set(Articulo.objects.values_list("url", flat=True)), {
+            "https://medio.cl/arica/nota.html", "https://medio.cl/arica/directo",
+        })
+        registro = RegistroBusqueda.objects.get(consulta=consulta)
+        self.assertEqual((registro.resueltas, registro.no_resueltas, registro.fuera_de_medio), (2, 1, 2))
+
+    @patch("observatorio.busqueda.requests.Session.get")
+    @patch("observatorio.busqueda.requests.Session.post")
+    def test_html_usa_el_primer_destino_aprobado(self, post, get):
+        medio = Medio.objects.create(nombre="Medio", dominio="medio.cl", ruta="/arica")
+        ConsultaBusqueda.objects.create(texto="Consulta", medio=medio)
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"organic": [
+            {"link": "https://www.google.com/goto?url=CAEShtml"},
+        ]}
+        get.return_value = patch_context({"Content-Type": "text/html"}, b"""
+          <a href="https://otro.cl/nota">Ajeno</a>
+          <a href="https://medio.cl/otra/nota">Otra seccion</a>
+          <meta http-equiv="refresh" content="0;url=https://medio.cl/arica/nota">
+          <a href="https://medio.cl/arica/segunda">Segunda</a>
+        """)
+        self.assertEqual(buscar()["urls_redireccion_resueltas"], 1)
+        self.assertEqual(Articulo.objects.get().url, "https://medio.cl/arica/nota")
+
+
+def patch_context(headers, contenido=b""):
+    from contextlib import nullcontext
+
+    return nullcontext(SimpleNamespace(headers=headers, iter_content=lambda _: iter([contenido])))
+
+
+class CostoHistoricoTest(TestCase):
+    @override_settings(SERPER_USD_POR_1000="2.00")
+    @patch("observatorio.busqueda.requests.Session.post")
+    def test_estima_solo_medio_y_termino_seleccionados(self, post):
+        call_command("sembrar_consultas", stdout=StringIO())
+        salida = StringIO()
+        call_command("carga_historica", "--desde", "2025-01-01", "--hasta", "2025-12-31",
+                     "--medios", "biobiochile.cl", "--terminos", "suicidio", stdout=salida)
+        self.assertIn("1 rangos × 1 consultas × 3 páginas = 3", salida.getvalue())
+        self.assertIn("USD 0.006", salida.getvalue())
+        post.assert_not_called()

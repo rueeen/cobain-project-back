@@ -46,6 +46,7 @@ class Medio(models.Model):
 class ConsultaBusqueda(models.Model):
     texto = models.CharField(max_length=500, unique=True)
     medio = models.ForeignKey(Medio, null=True, blank=True, on_delete=models.SET_NULL)
+    termino = models.CharField(max_length=100, blank=True)
     activa = models.BooleanField(default=True)
     ultima_ejecucion = models.DateTimeField(null=True, blank=True)
 
@@ -172,6 +173,9 @@ class RegistroBusqueda(models.Model):
     resultados = models.PositiveIntegerField(default=0)
     nuevos = models.PositiveIntegerField(default=0)
     estado_http = models.PositiveSmallIntegerField(null=True)
+    resueltas = models.PositiveIntegerField(default=0)
+    no_resueltas = models.PositiveIntegerField(default=0)
+    fuera_de_medio = models.PositiveIntegerField(default=0)
 
     class Meta:
         indexes = [models.Index(fields=["consulta", "tbs", "pagina", "estado_http"])]
@@ -180,5 +184,5 @@ class RegistroBusqueda(models.Model):
 class EjecucionPipeline(models.Model):
     inicio = models.DateTimeField(auto_now_add=True)
     fin = models.DateTimeField(null=True)
-    estado = models.CharField(max_length=12, default="en_curso")
+    estado = models.CharField(max_length=16, default="en_curso")
     resumen = models.JSONField(default=dict)
