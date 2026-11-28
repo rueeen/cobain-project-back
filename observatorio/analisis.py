@@ -1,6 +1,6 @@
 import math
 import re
-import time
+from contextlib import ExitStack
 from datetime import date
 
 import anthropic
@@ -9,6 +9,7 @@ from django.conf import settings
 from django.core.management.base import CommandError
 from django.db import transaction
 
+from .articulos import ErrorArticulo, marcar_duplicado, registrar_error
 from .fuentes import huella
 from .models import CIE10, SECTORES, SEXOS, TIPOS, Articulo, Caso
 
@@ -93,52 +94,63 @@ def validar(datos):
 
 
 def extraer_variables(cliente, texto):
-    for intento in range(3):
-        try:
-            respuesta = cliente.messages.create(
-                model=settings.ANTHROPIC_MODEL, max_tokens=4096, system=PROMPT,
-                messages=[{"role": "user", "content": texto}],
-                tools=[HERRAMIENTA],
-                tool_choice={"type": "tool", "name": HERRAMIENTA["name"]},
-            )
-            if respuesta.stop_reason == "max_tokens":
-                raise ValueError("Respuesta truncada.")
-            bloques = [
-                bloque for bloque in respuesta.content
-                if bloque.type == "tool_use" and bloque.name == HERRAMIENTA["name"]
-            ]
-            if len(bloques) != 1:
-                raise ValueError("Se esperaba una llamada a la herramienta.")
-            return validar(bloques[0].input)
-        except (anthropic.APIError, ValueError, TypeError, OverflowError):
-            if intento == 2:
-                raise
-            time.sleep(2 ** intento)
+    respuesta = cliente.messages.create(
+        model=settings.ANTHROPIC_MODEL, max_tokens=4096, system=PROMPT,
+        messages=[{"role": "user", "content": texto}],
+        tools=[HERRAMIENTA],
+        tool_choice={"type": "tool", "name": HERRAMIENTA["name"]},
+    )
+    if respuesta.stop_reason == "max_tokens":
+        raise ValueError("Respuesta truncada.")
+    bloques = [
+        bloque for bloque in respuesta.content
+        if bloque.type == "tool_use" and bloque.name == HERRAMIENTA["name"]
+    ]
+    if len(bloques) != 1:
+        raise ValueError("Se esperaba una llamada a la herramienta.")
+    return validar(bloques[0].input)
 
 
 def analizar(descargador, textos=None, ids=None):
     articulos = Articulo.objects.filter(estado=Articulo.Estado.DESCARGADO).select_related("medio")
     if ids is not None:
         articulos = articulos.filter(pk__in=ids)
-    resumen = {"analizados": 0, "descartados": 0, "errores_analisis": 0, "casos_creados": 0}
-    if not articulos.exists():
-        return resumen
-    if not settings.ANTHROPIC_API_KEY:
-        raise CommandError("Configura ANTHROPIC_API_KEY.")
-
-    with anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY, max_retries=0, timeout=60) as cliente:
-        for articulo in articulos.iterator():
+    resumen = {"analizados": 0, "descartados": 0, "errores_analisis": 0,
+               "casos_creados": 0, "duplicados": 0}
+    with ExitStack() as recursos:
+        cliente = None
+        for articulo in articulos.order_by("pk"):
             filtro = Articulo.objects.filter(pk=articulo.pk, estado=Articulo.Estado.DESCARGADO)
+            texto = textos.pop(articulo.pk, None) if textos is not None else None
+            if marcar_duplicado(articulo, filtro, articulo.hash_texto):
+                resumen["duplicados"] += 1
+                continue
+            if cliente is None:
+                if not settings.ANTHROPIC_API_KEY:
+                    raise CommandError("Configura ANTHROPIC_API_KEY.")
+                cliente = recursos.enter_context(anthropic.Anthropic(
+                    api_key=settings.ANTHROPIC_API_KEY, max_retries=0, timeout=60,
+                ))
             try:
-                texto = textos.pop(articulo.pk, None) if textos is not None else None
                 if texto is None:
                     texto, _ = descargador.extraer(articulo)
                 if huella(texto) != articulo.hash_texto:
-                    raise ValueError("El contenido cambió después de calcular la huella.")
+                    raise ErrorArticulo("contenido_cambiado", temporal=True)
                 datos = extraer_variables(cliente, texto)
-            except (anthropic.APIError, OSError, ValueError, TypeError, OverflowError,
-                    requests.RequestException):
-                resumen["errores_analisis"] += filtro.update(estado=Articulo.Estado.ERROR)
+            except ErrorArticulo as error:
+                resumen["errores_analisis"] += registrar_error(articulo, filtro, error.codigo, error.temporal)
+                continue
+            except anthropic.APIError as error:
+                estado = getattr(error, "status_code", None)
+                temporal = estado is None or estado in {408, 409, 429} or estado >= 500
+                resumen["errores_analisis"] += registrar_error(articulo, filtro, "api_claude", temporal)
+                continue
+            except (requests.Timeout, requests.ConnectionError, OSError) as error:
+                codigo = "timeout" if isinstance(error, requests.Timeout) else "red"
+                resumen["errores_analisis"] += registrar_error(articulo, filtro, codigo, temporal=True)
+                continue
+            except (ValueError, TypeError, OverflowError, requests.RequestException):
+                resumen["errores_analisis"] += registrar_error(articulo, filtro, "respuesta_invalida", temporal=True)
                 continue
             finally:
                 texto = None
@@ -147,6 +159,7 @@ def analizar(descargador, textos=None, ids=None):
             with transaction.atomic():
                 actualizado = filtro.update(
                     estado=Articulo.Estado.ANALIZADO if relevante else Articulo.Estado.DESCARTADO,
+                    ultimo_error="", proximo_intento=None,
                     titulo=TITULOS[datos["tipo_nota"]],
                     es_relevante=datos["es_relevante"],
                     tipo_nota=datos["tipo_nota"],

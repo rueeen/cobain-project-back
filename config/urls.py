@@ -15,6 +15,7 @@ urlpatterns = [
     path("api/articulos/", api.Articulos.as_view(), name="articulos"),
     path("api/medios/", api.Medios.as_view(), name="medios"),
     path("api/medios/<int:pk>/", api.MedioDetalle.as_view(), name="medio_detalle"),
+    path("api/busquedas/", api.Busquedas.as_view(), name="busquedas"),
     path("api/pipeline/ejecutar/", api.Pipeline.as_view(), name="ejecutar_pipeline"),
     path("api/exportar/excel/", api.Excel.as_view(), name="exportar_excel"),
 ]

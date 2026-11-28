@@ -10,10 +10,11 @@ from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .busqueda import PERIODOS, construir_tbs
 from .estadisticas import estadisticas
 from .excel import generar_excel, nombre_excel
 from .models import (
-    SECTORES, SEXOS, TRAMOS, AliasCategoria, Articulo, BusquedaSerper,
+    SECTORES, SEXOS, TRAMOS, AliasCategoria, Articulo, RegistroBusqueda,
     Caso, DatoOficialDEIS, EjecucionPipeline, Medio, resolver_alias,
 )
 from .pipeline import ejecutar_pipeline
@@ -59,7 +60,8 @@ class ArticuloSerializer(serializers.ModelSerializer):
     class Meta:
         model = Articulo
         fields = ("id", "medio", "medio_nombre", "url", "titulo", "fecha_publicacion",
-                  "estado", "es_relevante", "tipo_nota", "cumple_pautas_oms", "incluye_linea_ayuda")
+                  "estado", "es_relevante", "tipo_nota", "cumple_pautas_oms", "incluye_linea_ayuda",
+                  "intentos", "ultimo_error")
 
 
 class MedioSerializer(serializers.ModelSerializer):
@@ -71,7 +73,7 @@ class MedioSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Medio
-        fields = ("id", "nombre", "dominio", "activo")
+        fields = ("id", "nombre", "dominio", "activo", "tipo", "ruta")
 
 
 class Casos(generics.ListAPIView):
@@ -117,9 +119,13 @@ class Resumen(APIView):
         return Response({
             "casos": Caso.objects.count(),
             "articulos_analizados": Articulo.objects.filter(estado=Articulo.Estado.ANALIZADO).count(),
+            "articulos_duplicados": Articulo.objects.filter(estado=Articulo.Estado.DUPLICADO).count(),
+            "pendientes_reintento": Articulo.objects.filter(
+                estado=Articulo.Estado.ERROR, proximo_intento__isnull=False,
+            ).count(),
             "articulos_descartados": Articulo.objects.filter(estado=Articulo.Estado.DESCARTADO).count(),
             "ultimo_pipeline": EjecucionPipeline.objects.order_by("-inicio", "-pk").values().first(),
-            "consultas_serper_mes": BusquedaSerper.objects.filter(fecha__gte=inicio).count(),
+            "consultas_serper_mes": RegistroBusqueda.objects.filter(fecha__gte=inicio).count(),
         })
 
 
@@ -136,14 +142,50 @@ class Estadisticas(APIView):
         return Response(estadisticas(casos, oficiales, articulos, list(AliasCategoria.objects.all())))
 
 
+class FiltroPipeline(serializers.Serializer):
+    periodo = serializers.ChoiceField(choices=PERIODOS, required=False)
+    desde = serializers.DateField(required=False)
+    hasta = serializers.DateField(required=False)
+
+    def validate(self, attrs):
+        try:
+            construir_tbs(**attrs)
+        except ValueError as error:
+            raise serializers.ValidationError(str(error)) from error
+        if "desde" in attrs:
+            if attrs["hasta"] > timezone.localdate():
+                raise serializers.ValidationError("Hasta no puede ser una fecha futura.")
+            if (attrs["hasta"] - attrs["desde"]).days >= 366:
+                raise serializers.ValidationError("El rango máximo es de 366 días.")
+        return attrs
+
+
 class Pipeline(APIView):
     permission_classes = (IsAdminUser,)
 
     def post(self, request):
+        filtro = FiltroPipeline(data=request.data)
+        filtro.is_valid(raise_exception=True)
         try:
-            return Response(ejecutar_pipeline(limite=2, limite_articulos=10))
+            return Response(ejecutar_pipeline(limite=2, limite_articulos=10, **filtro.validated_data))
         except CommandError as error:
             return Response({"detail": str(error)}, status=503)
+
+
+class BusquedaSerializer(serializers.ModelSerializer):
+    consulta = serializers.CharField(source="consulta.texto", default=None)
+    medio = serializers.CharField(source="consulta.medio.nombre", default=None)
+
+    class Meta:
+        model = RegistroBusqueda
+        fields = ("fecha", "consulta", "medio", "tbs", "pagina", "resultados", "nuevos", "estado_http")
+
+
+class Busquedas(generics.ListAPIView):
+    permission_classes = (IsAdminUser,)
+    serializer_class = BusquedaSerializer
+    pagination_class = None
+    queryset = RegistroBusqueda.objects.select_related("consulta__medio").order_by("-fecha", "-pk")[:100]
 
 
 class Excel(APIView):
