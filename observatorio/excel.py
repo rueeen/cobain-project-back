@@ -49,7 +49,9 @@ def grafico(libro, hoja, posicion, titulo, tipo, encabezados, filas, col, porcen
 
 def generar_excel(destino):
     casos = Caso.objects.annotate(n_fuentes=Count("articulos")).order_by("pk")
-    articulos = Articulo.objects.select_related("medio").order_by("pk")
+    articulos = Articulo.objects.exclude(
+        estado=Articulo.Estado.SIN_COINCIDENCIA,
+    ).select_related("medio").order_by("pk")
     oficiales = DatoOficialDEIS.objects.filter(comuna_codigo="15101")
     categorias = list(AliasCategoria.objects.all())
     with xlsxwriter.Workbook(destino, {

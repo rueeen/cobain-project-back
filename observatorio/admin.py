@@ -2,7 +2,7 @@ from django.contrib import admin
 
 from .models import (
     AliasCategoria, Articulo, RegistroBusqueda, Caso, ConsultaBusqueda,
-    DatoOficialDEIS, EjecucionPipeline, Medio,
+    DatoOficialDEIS, EjecucionPipeline, FuenteListado, Medio,
 )
 
 
@@ -49,3 +49,10 @@ class ArticuloAdmin(admin.ModelAdmin):
 
 
 admin.site.register([Medio, ConsultaBusqueda, RegistroBusqueda, EjecucionPipeline])
+
+
+@admin.register(FuenteListado)
+class FuenteListadoAdmin(admin.ModelAdmin):
+    list_display = ("url_listado", "medio", "tipo", "activa", "ultima_lectura", "ultimo_estado")
+    list_filter = ("activa", "tipo")
+    readonly_fields = ("ultima_lectura", "ultimo_estado", "avance_historico")

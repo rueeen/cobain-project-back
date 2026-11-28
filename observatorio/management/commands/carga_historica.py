@@ -6,6 +6,7 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
 from observatorio.busqueda import construir_tbs, consultas_activas
+from observatorio.listados import fuentes_activas, limite_paginas
 from observatorio.models import RegistroBusqueda
 from observatorio.pipeline import ejecutar_pipeline
 
@@ -44,10 +45,38 @@ class Command(BaseCommand):
         paginas = options["max_paginas"]
         if desde > hasta or paginas < 1:
             raise CommandError("Revisa el orden de las fechas y usa al menos una página.")
+        dominios = [dominio.lower() for dominio in options["medios"] or []]
+        fuentes = list(fuentes_activas(dominios))
+        rango = f"{desde}:{hasta}"
+        paginas_listados = notas = 0
+        for fuente in fuentes:
+            avance = fuente.avance_historico.get(rango, {})
+            restantes = 0 if avance.get("completo") else max(
+                0, limite_paginas(fuente, historico=True) - avance.get("pagina", 0),
+            )
+            paginas_listados += restantes
+            notas += restantes * (50 if fuente.tipo == "wordpress_api" else 20)
+        self.stdout.write(
+            f"Listados: {len(fuentes)} fuentes, hasta {paginas_listados} páginas pendientes, "
+            f"unas {notas} notas y unos {(paginas_listados + notas) * 2} s de pausas."
+        )
+        if options["confirmar"] and (fuentes or not settings.SERPER_ACTIVO):
+            resumen = ejecutar_pipeline(
+                desde=desde, hasta=hasta, historico=True, dominios=dominios, incluir_serper=False,
+            )
+            if resumen.get("mensaje"):
+                self.stdout.write(resumen["mensaje"])
+            self.stdout.write(
+                f"Listados leídos: {resumen['paginas_leidas']} · "
+                f"urls_nuevas_listados {resumen['urls_nuevas_listados']} · "
+                f"sin_coincidencia {resumen['sin_coincidencia']} · errores_fuente {resumen['errores_fuente']}"
+            )
+        if not settings.SERPER_ACTIVO:
+            return
         tandas = list(rangos(desde, hasta, MESES_POR_TRAMO[options["tramo"]]))
         seleccion = consultas_activas()
-        if options["medios"]:
-            seleccion = seleccion.filter(medio__dominio__in=[dominio.lower() for dominio in options["medios"]])
+        if dominios:
+            seleccion = seleccion.filter(medio__dominio__in=dominios)
         if options["terminos"]:
             seleccion = seleccion.filter(termino__in=options["terminos"])
         consultas = list(seleccion.values_list("pk", flat=True))
@@ -72,7 +101,7 @@ class Command(BaseCommand):
             return
         for indice, (inicio, fin) in enumerate(tandas, 1):
             resumen = ejecutar_pipeline(
-                desde=inicio, hasta=fin, max_paginas=paginas, todas=True, consulta_ids=consultas,
+                desde=inicio, hasta=fin, max_paginas=paginas, todas=True, consulta_ids=consultas, incluir_listados=False,
             )
             self.stdout.write(
                 f"Rango {indice}/{len(tandas)} · consultas {resumen['consultas_serper']} · "

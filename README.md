@@ -26,21 +26,19 @@ Las pruebas simulan Serper y Anthropic y usan una base de datos temporal. No req
 
 ## Ingesta y privacidad
 
-Tras actualizar una instalación existente, ejecuta `python manage.py migrate` y luego `python manage.py sembrar_consultas` para activar las consultas por término. La migración conserva las llamadas Serper históricas en el contador mensual. Esas filas carecen del detalle de la consulta. También normaliza URLs existentes y reúne las fuentes de los casos.
-
-Completa `SERPER_API_KEY` y `ANTHROPIC_API_KEY` en `.env` antes de ejecutar el pipeline. Configura `ANTHROPIC_MODEL` con un modelo disponible en tu cuenta que admita llamadas a herramientas. La plantilla incluye el identificador solicitado.
+Ejecuta `python manage.py migrate` para instalar los listados iniciales. Configura `ANTHROPIC_API_KEY` y un `ANTHROPIC_MODEL` que admita llamadas a herramientas. `SERPER_ACTIVO=False` viene por defecto. Las fuentes directas funcionan sin clave de Serper.
 
 ```bash
 python manage.py pipeline_completo
 ```
 
-`sembrar_consultas` es idempotente. La siembra crea una consulta simple por término y medio activo. Las consultas combinadas se desactivan y conservan su historial. Cada llamada a Serper queda registrada con sus resultados y su estado. El máximo se controla con `MAX_BUSQUEDAS_POR_EJECUCION` y se puede reducir por ejecución con `--limite 5`. `MAX_ARTICULOS_POR_EJECUCION` limita el procesamiento a 30 artículos por defecto y también se aplica al comando de descarga. El pipeline da prioridad a los artículos ya descargados y usa el cupo restante para los pendientes. La tarea diaria usa los valores de `.env`. La ejecución manual por API admite hasta 2 búsquedas y 10 artículos, respetando cualquier límite inferior configurado. El pipeline registra el resultado de cada fase y presenta errores en sus contadores. Los errores temporales se reintentan después de 1, 6 y 24 horas. Los errores permanentes quedan para revisión en el admin. Se conserva solo un código de error.
+El pipeline lee listados regionales, agrega enlaces inéditos a la cola y descarga sus notas respetando `robots.txt`. Se detiene en la primera página sin enlaces nuevos, o al alcanzar el tope diario de cada fuente. Solo envía a Claude las notas cuyo texto coincide con algún término de `TERMINOS_FILTRO`, editable en `.env` con separador `|`. La comparación ignora tildes y mayúsculas. Las demás quedan en `sin_coincidencia` con metadatos y huella, y se omiten del Excel y de la API de artículos salvo filtro explícito.
+
+`MAX_ARTICULOS_POR_EJECUCION` limita el procesamiento diario a 30 artículos por defecto. La ejecución manual por API procesa hasta 10 y, si Serper está activo, hace hasta 2 búsquedas. Los errores temporales se reintentan tras 1, 6 y 24 horas. El resumen incluye fuentes y páginas leídas, nuevas URLs de listados, artículos sin coincidencia y errores de fuente.
 
 Comandos individuales, en orden:
 
 ```bash
-python manage.py buscar_noticias --limite 5 --periodo w
-python manage.py pipeline_completo --desde 2026-01-01 --hasta 2026-03-31
 python manage.py reintentar_errores
 python manage.py descargar_articulos
 python manage.py analizar_con_claude
@@ -53,48 +51,36 @@ python manage.py exportar_excel
 - Si se ejecutan descarga y análisis por separado, el análisis vuelve a descargar el texto y comprueba la huella. Si cambió, el artículo pasa a `error` y vuelve a la cola cuando vence su plazo de reintento. Claude clasifica el método en un código CIE-10 cuando la nota lo menciona y devuelve solo ese código. API y Excel exportan únicamente el alias. Solo los superusuarios gestionan los rangos en el admin.
 - La deduplicación compara casos de medios distintos con fecha cercana y el mismo sexo conocido. Edad, sector y categoría deben ser compatibles cuando ambos casos tienen el dato. Conserva el caso de mayor confianza y completa sus campos vacíos. La API y el Excel incluyen filas individuales con características demográficas, por lo que su acceso requiere usuarios autorizados y los informes deben manejarse como información de acceso restringido.
 
-## Medios iniciales
+## Fuentes directas iniciales
 
-| Medio | Dominio | Tipo | Sección |
+| Medio | Tipo | Listado | Paginación |
 | --- | --- | --- | --- |
-| La Estrella de Arica | `estrellaarica.cl` | local | |
-| SoyChile (Arica) | `soychile.cl` | nacional | `/arica` |
-| El Morrocotudo | `elmorrocotudo.cl` | local | |
-| Radio Puerta Norte | `radiopuertanorte.cl` | local | |
-| G5 Noticias | `g5noticias.cl` | nacional | |
-| BioBioChile | `biobiochile.cl` | nacional | |
-| El Mostrador – Aquí Arica | `elmostrador.cl` | nacional | `/aqui-arica` |
-| 24 Horas (Arica) | `24horas.cl` | nacional | |
-| La Tercera | `latercera.com` | nacional | |
-| T13 | `t13.cl` | nacional | |
-| Cooperativa | `cooperativa.cl` | nacional | |
-| Radio U. de Chile | `radio.uchile.cl` | nacional | |
+| BioBioChile | HTML | [Arica y Parinacota](https://www.biobiochile.cl/lista/categorias/region-de-arica-y-parinacota) | Primera página |
+| 24 Horas | HTML | [Arica](https://www.24horas.cl/regiones/zona-norte/arica) | `/p/{n}` |
+| SoyChile | HTML | [Arica](https://www.soychile.cl/arica/) | Primera página, con patrón que excluye otras regiones |
+| Radio Puerta Norte | WordPress | [Portada](https://radiopuertanorte.cl) | API de entradas, con alternativa HTML `/page/{n}/` |
+| El Mostrador | HTML | [Aquí Arica](https://www.elmostrador.cl/categoria/aqui-arica/) | Primera página |
 
-El 28 de noviembre de 2026 se intentó consultar `robots.txt` en los 12 dominios. El proxy del entorno rechazó las conexiones, por lo que la disponibilidad y los permisos de descarga siguen sin verificar. Compruébalos en PythonAnywhere para las rutas de artículos y el agente `ObservatorioArica/1.0`. Puedes desactivar un medio en el admin si bloquea la descarga.
+La Estrella de Arica queda desactivada porque su `robots.txt` prohíbe la descarga automatizada. El Morrocotudo sigue activo para Serper y queda sin listado directo. G5, La Tercera, T13, Cooperativa y Radio U. de Chile también quedan sin listado. El proxy del entorno devolvió 403 al comprobar la segunda página de El Mostrador, así que el listado inicial se limita a la primera. La paginación se puede configurar tras comprobarla desde el servidor de despliegue.
 
-## Fechas y consumo de búsquedas
+### Configurar y probar una fuente
 
-La tarea diaria rota las consultas con `FRECUENCIA_BUSQUEDA_DIAS=7`. Ejecuta las que nunca tuvieron éxito o cuyo último éxito ocurrió hace siete días o más, hasta `MAX_BUSQUEDAS_POR_EJECUCION`. Usa un rango exacto con dos días de solapamiento desde el último éxito, o los últimos 30 días en la primera búsqueda. Con 48 consultas, el promedio esperado una vez repartida la rotación es de unas **7 llamadas diarias o 210 al mes**. Las primeras ejecuciones pueden concentrar más consultas.
-
-Puedes usar `--periodo d|w|m|y` para día, semana, mes o año, o pasar `--desde` y `--hasta` para saltar la rotación y aplicar el mismo filtro a las consultas activas, dentro del límite configurado. `buscar_noticias` también admite `--pagina`. `BUSQUEDA_PERIODO_DEFECTO=w` solo aplica a la ejecución manual por API sin filtros. Las páginas de rango fijo ya completadas se omiten; las relativas pueden repetirse.
-
-Las redirecciones de Google se resuelven antes de validar el medio y su sección. El resumen distingue `urls_redireccion_resueltas`, `urls_no_resueltas`, `urls_fuera_de_medio` y `urls_invalidas`. En una red con acceso restringido, habilita `google.com` y `www.google.com` si necesitas resolver enlaces codificados.
+Crea un `FuenteListado` en Django admin o envía `POST /api/fuentes/` con el ID del medio, `tipo`, `url_listado` y `patron_articulo`. Para un listado paginado, indica un `patron_paginacion` con `{n}`. Las URLs deben pertenecer al dominio del medio y el patrón debe ser una expresión regular válida. Usa `POST /api/fuentes/<id>/probar/` para revisar la página uno. Devuelve los totales de URLs encontradas, coincidentes y nuevas, y hasta cinco ejemplos, sin crear artículos. La API de fuentes requiere permisos de staff.
 
 ### Carga histórica
 
-El comando muestra el máximo de llamadas como rangos × consultas activas × páginas, los registros que se omitirán y el costo restante aproximado según `SERPER_USD_POR_1000`. Por defecto usa tramos anuales y hasta tres páginas. Admite `--tramo mensual|trimestral|anual`; con 48 consultas, 28 trimestres y dos páginas, el máximo sería de 2.688 llamadas. Añade `--medios` y `--terminos` para acotar la carga.
-
-Añade `--confirmar` para usar la API. El límite diario de búsquedas no se aplica a esta operación. Cada tanda aplica `MAX_ARTICULOS_POR_EJECUCION` a la cola y pide otra página solo si la anterior devolvió 10 resultados y creó al menos un artículo. Repite el comando con los mismos filtros para reanudar. Las páginas exitosas se omiten y la cola pendiente sigue procesándose.
-
-Prueba manual con claves configuradas y una base sin ese rango registrado:
-
 ```bash
-python manage.py sembrar_consultas
-python manage.py carga_historica --desde 2025-01-01 --hasta 2025-12-31 --medios biobiochile.cl --terminos suicidio
-python manage.py carga_historica --desde 2025-01-01 --hasta 2025-12-31 --medios biobiochile.cl --terminos suicidio --confirmar
+python manage.py carga_historica --desde 2025-01-01 --hasta 2025-12-31 --medios 24horas.cl radiopuertanorte.cl
+python manage.py carga_historica --desde 2025-01-01 --hasta 2025-12-31 --medios 24horas.cl radiopuertanorte.cl --confirmar
 ```
 
-La estimación para este filtro es de hasta tres llamadas. En la ejecución confirmada, revisa `articulos_nuevos` y el contador de redirecciones resueltas. Los resultados dependen del índice de Serper y de los artículos ya registrados.
+Sin `--confirmar`, el comando estima las páginas pendientes, el volumen de notas y el tiempo de espera sin contactar a los medios. Usa 50 notas por página de WordPress y 20 para HTML o RSS, con dos segundos por descarga estimada de listado o nota. La latencia de red, `robots.txt` y el análisis pueden aumentar el tiempo real.
+
+La carga se detiene cuando una página está vacía, todas sus notas son anteriores al rango o alcanza el máximo histórico de la fuente. Usa la fecha del listado, de la URL o de los metadatos de la nota. Las notas sin fecha verificable se omiten en histórico. Repite el mismo rango para continuar desde la última página guardada. Los listados sin paginación solo ofrecen las notas de su primera página.
+
+### Serper opcional
+
+Para añadir búsquedas, configura `SERPER_ACTIVO=True`, `SERPER_API_KEY` y ejecuta `python manage.py sembrar_consultas`. Se conserva la rotación habitual y el historial de búsquedas. En carga histórica, `--terminos`, `--tramo` y `--max-paginas` se aplican a Serper. Los enlaces de Google con destino legible se validan contra el medio; los codificados se cuentan como no resueltos sin contactar a Google. `buscar_noticias` sigue disponible para búsquedas explícitas.
 
 ## Datos oficiales del DEIS
 
@@ -133,6 +119,9 @@ Envía el token de acceso en la cabecera `Authorization: Bearer <access>`. El lo
 | GET, POST | `/api/medios/` | Solo staff |
 | PATCH | `/api/medios/<id>/` | Solo staff |
 | POST | `/api/pipeline/ejecutar/` | Solo staff. Hasta 2 búsquedas y 10 artículos, sujeto a límites inferiores en `.env`. Acepta `{"periodo":"w"}` o `{"desde":"2026-01-01","hasta":"2026-03-31"}`, hasta 366 días y sin fechas futuras. Sin body usa el periodo predeterminado |
+| GET, POST | `/api/fuentes/` | Solo staff. Lista o crea fuentes de listado |
+| PATCH | `/api/fuentes/<id>/` | Solo staff. Edita una fuente |
+| POST | `/api/fuentes/<id>/probar/` | Solo staff. Comprueba la primera página sin crear artículos |
 | GET | `/api/busquedas/` | Solo staff. Últimas 100 llamadas Serper con consulta, término, medio, filtro, página, resultado y contadores de redirecciones |
 | GET | `/api/exportar/excel/` | Descarga del informe XLSX |
 
@@ -140,7 +129,7 @@ El porcentaje OMS usa como denominador las notas analizadas con evaluación disp
 
 ## Despliegue en PythonAnywhere
 
-La cuenta gratuita restringe el acceso a internet a una lista blanca. Para descargar artículos de medios fuera de esa lista se necesita un plan pagado. Comprueba el acceso a los dominios de los medios, `google.serper.dev` y `api.anthropic.com` antes de programar el pipeline.
+La cuenta gratuita restringe el acceso a internet a una lista blanca. Para descargar artículos de medios fuera de esa lista se necesita un plan pagado. Comprueba el acceso a los dominios de los medios y `api.anthropic.com`. Si habilitas Serper, comprueba también `google.serper.dev` antes de programar el pipeline.
 
 1. Coloca el checkout en `~/observatorio-arica-back`, crea el virtualenv en `.venv` con la versión elegida de Python y ejecuta `pip install -r requirements-mysql.txt` desde él.
 2. En el panel **Databases**, crea la base MySQL. En `.env`, configura `DB_ENGINE=mysql`, `DB_NAME` con el nombre completo de la base, y `DB_USER`, `DB_PASSWORD` y `DB_HOST` con los datos del panel. Define `DEBUG=False`, una `SECRET_KEY` propia, el dominio real en `ALLOWED_HOSTS` y el origen HTTPS del frontend en `CORS_ALLOWED_ORIGINS`.
