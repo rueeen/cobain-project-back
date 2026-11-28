@@ -1,0 +1,204 @@
+import codecs
+import csv
+import io
+import re
+import unicodedata
+import zipfile
+from collections import Counter
+from contextlib import contextmanager
+from datetime import date, datetime
+from pathlib import PurePosixPath
+
+from django.core.management.base import CommandError
+from django.db import transaction
+
+from .models import CIE10, DatoOficialDEIS, tramo_etario
+
+
+COLUMNAS = {
+    "anio": ("ANO_DEF", "AÑO", "ANO", "ANIO", "AÑO_DEF"),
+    "fecha": ("FECHA_DEF", "FECHA_DEFUNCION"),
+    "comuna": ("COMUNA_RESIDENCIA", "CODIGO_COMUNA_RESIDENCIA", "COD_COMUNA", "COMUNA"),
+    "sexo": ("SEXO", "GLOSA_SEXO", "SEXO_NOMBRE"),
+    "edad": ("EDAD_CANT", "EDAD_CANTIDAD", "EDAD"),
+    "unidad_edad": ("EDAD_TIPO", "TIPO_EDAD"),
+    "causa": ("DIAG1", "CODIGO_CATEGORIA_DIAG1", "CODIGO_SUBCATEGORIA_DIAG1", "CAUSA_BASICA", "COD_CAUSA"),
+}
+COMUNA = 15101
+SEXOS_DEIS = {
+    "1": "M", "m": "M", "masculino": "M", "hombre": "M",
+    "2": "F", "f": "F", "femenino": "F", "mujer": "F",
+}
+
+
+def normalizar_columna(nombre):
+    letras = unicodedata.normalize("NFD", nombre.casefold())
+    return "".join(letra for letra in letras if letra.isalnum())
+
+
+def mapear_columnas(columnas):
+    nombres = {normalizar_columna(columna): columna for columna in columnas}
+    mapeo = {}
+    for campo, alias in COLUMNAS.items():
+        for nombre in alias:
+            clave = normalizar_columna(nombre)
+            if clave in nombres:
+                mapeo[campo] = nombres[clave]
+                break
+    faltan = {"comuna", "sexo", "edad", "unidad_edad", "causa"} - mapeo.keys()
+    if not ({"anio", "fecha"} & mapeo.keys()):
+        faltan.add("anio o fecha")
+    if faltan:
+        encontradas = ", ".join(columnas) or "(ninguna)"
+        raise CommandError(f"Faltan columnas: {', '.join(sorted(faltan))}. Columnas encontradas: {encontradas}.")
+    return mapeo
+
+
+@contextmanager
+def abrir_tabla(archivo, nombre, exigir_zip=False):
+    archivo.seek(0)
+    es_zip = zipfile.is_zipfile(archivo)
+    archivo.seek(0)
+    if es_zip:
+        with zipfile.ZipFile(archivo) as zip_deis:
+            opciones = [
+                entrada for entrada in zip_deis.infolist()
+                if not entrada.is_dir() and PurePosixPath(entrada.filename).suffix.lower() in {".csv", ".txt"}
+            ]
+            if not opciones:
+                raise CommandError("El ZIP DEIS no contiene un archivo CSV o TXT.")
+            entrada = max(opciones, key=lambda item: item.file_size)
+            with zip_deis.open(entrada) as contenido:
+                yield contenido, entrada.filename
+    elif exigir_zip or nombre.lower().endswith(".zip"):
+        raise CommandError("La respuesta DEIS no es un ZIP válido.")
+    else:
+        yield archivo, nombre
+
+
+def detectar_formato(entrada, encoding, delimitador):
+    muestra = entrada.read(65536)
+    entrada.seek(0)
+    if not encoding:
+        try:
+            codecs.getincrementaldecoder("utf-8-sig")().decode(muestra)
+            encoding = "utf-8-sig"
+        except UnicodeDecodeError:
+            encoding = "latin-1"
+    if delimitador is not None:
+        if len(delimitador) != 1:
+            raise CommandError("El delimitador debe ser un carácter.")
+    else:
+        texto = codecs.getincrementaldecoder(encoding)().decode(muestra)
+        lineas = texto.splitlines()
+        if len(muestra) == 65536 and len(lineas) > 1:
+            lineas.pop()
+        try:
+            delimitador = csv.Sniffer().sniff("\n".join(lineas[:20]), delimiters=";,|\t").delimiter
+        except csv.Error:
+            try:
+                delimitador = csv.Sniffer().sniff(lineas[0], delimiters=";,|\t").delimiter
+            except (csv.Error, IndexError):
+                encontradas = lineas[0] if lineas else "(ninguna)"
+                raise CommandError(f"No se detectó el delimitador. Columnas encontradas: {encontradas}.") from None
+    return encoding, delimitador
+
+
+def edad_en_anios(edad, unidad):
+    if not edad.isdecimal():
+        return None
+    cantidad = int(edad)
+    if unidad == "1" and cantidad <= 125:
+        return cantidad
+    if unidad in {"2", "3", "4"} and cantidad < 99:
+        return 0
+    return None
+
+
+def anio_de_fila(datos):
+    if datos.get("anio"):
+        anio = int(datos["anio"])
+    else:
+        valor = datos.get("fecha", "").split("T")[0].split(" ")[0]
+        try:
+            anio = date.fromisoformat(valor).year
+        except ValueError:
+            formato = "%d/%m/%Y" if "/" in valor else "%d-%m-%Y"
+            anio = datetime.strptime(valor, formato).year
+    if not 1900 <= anio <= 2100:
+        raise ValueError
+    return anio
+
+
+def leer_filas(lector, mapeo, solo_columnas):
+    conteo = Counter()
+    anios = set()
+    ejemplos = []
+    filas_leidas = 0
+    for fila in lector:
+        if None in fila or any(fila[columna] is None for columna in mapeo.values()):
+            raise CommandError(f"Fila incompleta o desalineada: {lector.line_num}.")
+        datos = {campo: fila[columna].strip() for campo, columna in mapeo.items()}
+        filas_leidas += 1
+        if solo_columnas:
+            ejemplos.append(datos)
+            if len(ejemplos) == 3:
+                break
+            continue
+        try:
+            anio = anio_de_fila(datos)
+        except ValueError:
+            raise CommandError(f"Año o fecha DEIS inválidos en la fila {lector.line_num}.") from None
+        anios.add(anio)
+        comuna = datos["comuna"]
+        grupo = datos["causa"].upper()
+        if not comuna.isdecimal() or int(comuna) != COMUNA:
+            continue
+        if not re.fullmatch(r"X\d{2}(?:\.?[0-9])?", grupo) or not re.fullmatch(CIE10, grupo[:3]):
+            continue
+        sexo = SEXOS_DEIS.get(datos["sexo"].casefold(), "Sin dato")
+        tramo = tramo_etario(edad_en_anios(datos["edad"], datos["unidad_edad"]))
+        conteo[anio, sexo, tramo, grupo[:3]] += 1
+    return filas_leidas, anios, conteo, ejemplos
+
+
+def leer_deis(archivo, nombre, *, encoding=None, delimitador=None, exigir_zip=False, solo_columnas=False):
+    try:
+        with abrir_tabla(archivo, nombre, exigir_zip) as (contenido, interno):
+            detectado, separador = detectar_formato(contenido, encoding, delimitador)
+            while True:
+                try:
+                    texto = io.TextIOWrapper(contenido, encoding=detectado, newline="")
+                    try:
+                        lector = csv.DictReader(texto, delimiter=separador, strict=True)
+                        columnas = lector.fieldnames or []
+                        mapeo = mapear_columnas(columnas)
+                        filas, anios, conteo, ejemplos = leer_filas(lector, mapeo, solo_columnas)
+                    finally:
+                        texto.detach()
+                    break
+                except UnicodeDecodeError:
+                    if encoding or detectado != "utf-8-sig":
+                        raise
+                    contenido.seek(0)
+                    detectado, separador = detectar_formato(contenido, "latin-1", delimitador)
+    except (OSError, ValueError, LookupError, csv.Error, zipfile.BadZipFile, RuntimeError) as error:
+        raise CommandError(f"No se pudo leer la base DEIS ({type(error).__name__}).") from None
+    if solo_columnas:
+        return {"archivo": interno, "encoding": detectado, "delimitador": separador,
+                "columnas_detectadas": columnas, "mapeo": mapeo, "filas": ejemplos}
+    if not anios:
+        raise CommandError("El archivo no contiene defunciones.")
+    resumen = {"filas_leidas": filas, "defunciones_incluidas": sum(conteo.values()),
+               "anios": sorted(anios), "columnas_detectadas": columnas, "grupos": len(conteo)}
+    return resumen, conteo
+
+
+@transaction.atomic
+def guardar_deis(resumen, conteo, preliminar):
+    DatoOficialDEIS.objects.filter(comuna_codigo=str(COMUNA), anio__in=resumen["anios"]).delete()
+    DatoOficialDEIS.objects.bulk_create([
+        DatoOficialDEIS(anio=anio, comuna_codigo=str(COMUNA), sexo=sexo, tramo_etario=tramo,
+                        grupo_cie10=grupo, cantidad=cantidad, preliminar=preliminar)
+        for (anio, sexo, tramo, grupo), cantidad in conteo.items()
+    ])

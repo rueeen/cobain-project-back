@@ -61,6 +61,7 @@ class FuenteListado(models.Model):
     max_paginas_historico = models.PositiveIntegerField(default=50, validators=[MinValueValidator(1)])
     ultima_lectura = models.DateTimeField(null=True, blank=True)
     ultimo_estado = models.CharField(max_length=40, blank=True)
+    ultimo_error_detalle = models.CharField(max_length=200, blank=True)
     avance_historico = models.JSONField(default=dict, blank=True)
 
     def clean(self):
@@ -208,12 +209,29 @@ class DatoOficialDEIS(models.Model):
     tramo_etario = models.CharField(max_length=8, choices=opciones(TRAMOS))
     grupo_cie10 = models.CharField(max_length=3, validators=[validar_cie10])
     cantidad = models.PositiveIntegerField()
+    preliminar = models.BooleanField(default=False)
 
     class Meta:
         constraints = [models.UniqueConstraint(
             fields=["anio", "comuna_codigo", "sexo", "tramo_etario", "grupo_cie10"],
             name="deis_grupo_unico",
         )]
+
+
+class ActualizacionDEIS(models.Model):
+    url = models.URLField(max_length=700)
+    fecha_publicacion = models.DateField(null=True, blank=True)
+    fecha_descarga = models.DateTimeField(auto_now_add=True)
+    estado = models.CharField(max_length=12)
+    filas_leidas = models.PositiveIntegerField(default=0)
+    defunciones_incluidas = models.PositiveIntegerField(default=0)
+    anios = models.JSONField(default=list)
+    columnas_detectadas = models.JSONField(default=list)
+    mensaje = models.TextField(blank=True)
+    preliminar = models.BooleanField(default=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["estado", "fecha_descarga"])]
 
 
 class RegistroBusqueda(models.Model):

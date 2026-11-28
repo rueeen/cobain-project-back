@@ -11,10 +11,11 @@ ESPERAS = (1, 6, 24)
 
 
 class ErrorArticulo(ValueError):
-    def __init__(self, codigo, temporal=False):
+    def __init__(self, codigo, temporal=False, http=None):
         super().__init__(codigo)
         self.codigo = codigo
         self.temporal = temporal
+        self.http = http
 
 
 def registrar_error(articulo, filtro, codigo, temporal=False):

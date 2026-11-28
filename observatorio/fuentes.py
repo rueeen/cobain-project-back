@@ -107,7 +107,7 @@ class Descargador:
                     break
                 destino = contenido
             if 500 <= estado < 600:
-                raise ErrorArticulo("http_5xx", temporal=True)
+                raise error_http(estado)
             permiso = RobotFileParser()
             if estado == 200:
                 permiso.parse(contenido.decode("utf-8", errors="replace").splitlines())
@@ -150,10 +150,10 @@ class Descargador:
 
 def error_http(estado):
     if 500 <= estado < 600:
-        return ErrorArticulo("http_5xx", temporal=True)
+        return ErrorArticulo("http_5xx", temporal=True, http=estado)
     if 400 <= estado < 500:
-        return ErrorArticulo("http_4xx")
-    return ErrorArticulo("http_inesperado")
+        return ErrorArticulo("http_4xx", http=estado)
+    return ErrorArticulo("http_inesperado", http=estado)
 
 
 def normalizar_texto(texto):
@@ -172,7 +172,7 @@ def huella(texto):
     return hashlib.sha256(texto.encode("utf-8")).hexdigest()
 
 
-def descargar(descargador, textos=None, limite=None, *, ids=None, preextraidos=None):
+def descargar(descargador, textos=None, limite=None, *, ids=None, preextraidos=None, progreso=None):
     maximo = max(0, settings.MAX_ARTICULOS_POR_EJECUCION)
     if limite is not None:
         maximo = max(0, min(maximo, limite))
@@ -181,7 +181,10 @@ def descargar(descargador, textos=None, limite=None, *, ids=None, preextraidos=N
         pendientes = pendientes.filter(pk__in=ids)
     pendientes = pendientes.order_by("pk")[:maximo]
     resumen = {"descargados": 0, "duplicados": 0, "errores_descarga": 0, "sin_coincidencia": 0}
-    for articulo in pendientes:
+    pendientes = list(pendientes)
+    for numero, articulo in enumerate(pendientes, 1):
+        if progreso and (numero == 1 or numero % 10 == 0 or numero == len(pendientes)):
+            progreso(f"Descargando {numero}/{len(pendientes)}…")
         filtro = Articulo.objects.filter(pk=articulo.pk, estado=Articulo.Estado.PENDIENTE)
         try:
             datos = preextraidos.pop(articulo.url, None) if preextraidos is not None else None

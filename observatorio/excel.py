@@ -76,7 +76,7 @@ def generar_excel(destino):
         hoja.set_column("C:C", 30)
         hoja.set_column("D:D", 65)
         tabla(libro, "DEIS", "TablaDEIS", (
-            "anio", "comuna_codigo", "sexo", "tramo_etario", "alias_categoria", "cantidad",
+            "anio", "comuna_codigo", "sexo", "tramo_etario", "alias_categoria", "cantidad", "preliminar",
         ), oficiales_por_alias(oficiales, categorias))
         resumen = libro.add_worksheet("Resumen")
         resumen.set_column("A:N", 18)
@@ -104,5 +104,6 @@ def generar_excel(destino):
             "En Excel, selecciona Insertar → Tabla dinámica.",
             "Elige TablaCasos como origen y confirma la ubicación.",
             "Tras modificar TablaCasos, usa Actualizar en la tabla dinámica.",
+            "Las cifras DEIS marcadas como preliminares pueden cambiar en las próximas actualizaciones.",
             "Los datos de prensa subestiman los casos reales; la referencia oficial es el DEIS.",
         ))

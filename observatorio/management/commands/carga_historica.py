@@ -1,3 +1,4 @@
+import json
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -40,6 +41,10 @@ class Command(BaseCommand):
         parser.add_argument("--terminos", nargs="+", metavar="TERMINO")
         parser.add_argument("--confirmar", action="store_true")
 
+    def progreso(self, mensaje):
+        self.stdout.write(mensaje)
+        self.stdout.flush()
+
     def handle(self, *args, **options):
         desde, hasta = options["desde"], options["hasta"]
         paginas = options["max_paginas"]
@@ -56,23 +61,31 @@ class Command(BaseCommand):
             )
             paginas_listados += restantes
             notas += restantes * (50 if fuente.tipo == "wordpress_api" else 20)
-        self.stdout.write(
+        resultado = {
+            "estimacion": {"fuentes": len(fuentes), "paginas": paginas_listados,
+                           "notas": notas, "segundos_pausa": (paginas_listados + notas) * 2},
+        }
+        self.progreso(
             f"Listados: {len(fuentes)} fuentes, hasta {paginas_listados} páginas pendientes, "
             f"unas {notas} notas y unos {(paginas_listados + notas) * 2} s de pausas."
         )
         if options["confirmar"] and (fuentes or not settings.SERPER_ACTIVO):
             resumen = ejecutar_pipeline(
-                desde=desde, hasta=hasta, historico=True, dominios=dominios, incluir_serper=False,
+                desde=desde, hasta=hasta, historico=True, dominios=dominios, incluir_serper=False, progreso=self.progreso,
             )
+            resultado.update(resumen)
             if resumen.get("mensaje"):
-                self.stdout.write(resumen["mensaje"])
-            self.stdout.write(
+                self.progreso(resumen["mensaje"])
+            self.progreso(
                 f"Listados leídos: {resumen['paginas_leidas']} · "
                 f"urls_nuevas_listados {resumen['urls_nuevas_listados']} · "
                 f"sin_coincidencia {resumen['sin_coincidencia']} · errores_fuente {resumen['errores_fuente']}"
             )
-        if not settings.SERPER_ACTIVO:
-            return
+        if settings.SERPER_ACTIVO:
+            resultado["serper"] = self.cargar_serper(desde, hasta, dominios, paginas, options)
+        self.progreso(json.dumps(resultado, ensure_ascii=False))
+
+    def cargar_serper(self, desde, hasta, dominios, paginas, options):
         tandas = list(rangos(desde, hasta, MESES_POR_TRAMO[options["tramo"]]))
         seleccion = consultas_activas()
         if dominios:
@@ -92,19 +105,24 @@ class Command(BaseCommand):
         except InvalidOperation as error:
             raise CommandError("SERPER_USD_POR_1000 debe ser un número no negativo.") from error
         costo = Decimal(total - omitidas) * tarifa / 1000
-        self.stdout.write(
+        self.progreso(
             f"{len(tandas)} rangos × {len(consultas)} consultas × {paginas} páginas = "
             f"{total} consultas máximas. Registradas: {omitidas}. Restantes como máximo: {total - omitidas}. "
             f"Costo estimado restante: USD {costo:.3f}."
         )
+        resultado = {"consultas_maximas": total, "consultas_omitidas": omitidas,
+                     "costo_estimado_usd": str(costo), "ejecuciones": []}
         if not options["confirmar"] or not consultas:
-            return
+            return resultado
         for indice, (inicio, fin) in enumerate(tandas, 1):
             resumen = ejecutar_pipeline(
-                desde=inicio, hasta=fin, max_paginas=paginas, todas=True, consulta_ids=consultas, incluir_listados=False,
+                desde=inicio, hasta=fin, max_paginas=paginas, todas=True, consulta_ids=consultas,
+                incluir_listados=False, progreso=self.progreso,
             )
-            self.stdout.write(
+            resultado["ejecuciones"].append(resumen)
+            self.progreso(
                 f"Rango {indice}/{len(tandas)} · consultas {resumen['consultas_serper']} · "
                 f"articulos_nuevos {resumen['articulos_nuevos']} · omitidas {resumen['consultas_omitidas']} · "
                 f"redirecciones resueltas {resumen['urls_redireccion_resueltas']}"
             )
+        return resultado

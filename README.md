@@ -76,7 +76,7 @@ python manage.py carga_historica --desde 2025-01-01 --hasta 2025-12-31 --medios 
 
 Sin `--confirmar`, el comando estima las páginas pendientes, el volumen de notas y el tiempo de espera sin contactar a los medios. Usa 50 notas por página de WordPress y 20 para HTML o RSS, con dos segundos por descarga estimada de listado o nota. La latencia de red, `robots.txt` y el análisis pueden aumentar el tiempo real.
 
-La carga se detiene cuando una página está vacía, todas sus notas son anteriores al rango o alcanza el máximo histórico de la fuente. Usa la fecha del listado, de la URL o de los metadatos de la nota. Las notas sin fecha verificable se omiten en histórico. Repite el mismo rango para continuar desde la última página guardada. Los listados sin paginación solo ofrecen las notas de su primera página.
+La carga se detiene cuando una página está vacía, todas sus notas son anteriores al rango o alcanza el máximo histórico de la fuente. Usa la fecha del listado, de la URL o de los metadatos de la nota. Las notas sin fecha verificable se omiten en histórico. Los comandos de ingesta imprimen el avance por página, descarga y análisis, y terminan con el resumen JSON. Repite el mismo rango para continuar desde la última página guardada. Los listados sin paginación solo ofrecen las notas de su primera página.
 
 ### Serper opcional
 
@@ -84,25 +84,30 @@ Para añadir búsquedas, configura `SERPER_ACTIVO=True`, `SERPER_API_KEY` y ejec
 
 ## Datos oficiales del DEIS
 
-Descarga los microdatos de **Defunciones** desde el [portal de Datos Abiertos del DEIS](https://deis.minsal.cl/#datosabiertos). Usa los archivos de defunciones y el diccionario de datos del período correspondiente. Importa archivos con **años completos**. Cada importación reemplaza, en una transacción, los agregados existentes de Arica para todos los años presentes en ese archivo.
+La publicación semanal **Defunciones por Causa 2024–2026** es preliminar. El comando busca el ZIP más reciente en el [repositorio de datos abiertos del DEIS](https://deis.minsal.cl/#datosabiertos), valida el dominio oficial y evita repetir importaciones de la misma URL.
 
 ```bash
-python manage.py importar_deis ruta/defunciones.csv
+python manage.py actualizar_deis
+python manage.py actualizar_deis --dias-atras 14
+python manage.py actualizar_deis --url 'https://repositoriodeis.minsal.cl/DatosAbiertos/VITALES/DEFUNCIONES_FUENTE_DEIS_2024_2026_24112026.zip' --solo-columnas
+```
+
+Ajusta `DEIS_URL_PLANTILLA`, `DEIS_ANIO_DESDE` y `DEIS_ANIO_HASTA` cuando cambie la publicación. Usa `--forzar` para volver a importar una URL registrada. `--solo-columnas` inspecciona el archivo, el formato y hasta tres filas limitadas a las columnas mapeadas, sin modificar la base. El entorno de desarrollo recibió un 403 del proxy al intentar acceder al ZIP de ejemplo. En una red restringida se requiere acceso a `repositoriodeis.minsal.cl`.
+
+En PythonAnywhere conviene programar `cd ~/observatorio-arica-back && .venv/bin/python manage.py actualizar_deis` como Scheduled Task semanal. Si prefieres usar la misma tarea diaria del pipeline, activa `DEIS_ACTUALIZAR_EN_PIPELINE=True` y el paso comprueba que hayan pasado siete días desde la última importación exitosa. El endpoint de actualización ejecuta la descarga de forma síncrona, por lo que un ZIP grande puede superar el tiempo máximo de una petición web.
+
+### Años consolidados 2016–2023
+
+Descarga los archivos consolidados de defunciones desde el portal del DEIS, junto con el diccionario de variables de cada período. Usa archivos que cubran años completos. Cada importación reemplaza los agregados de Arica para todos los años presentes en el archivo.
+
+```bash
+python manage.py importar_deis ruta/defunciones_2016_2023.zip --no-preliminar
 python manage.py importar_deis ruta/defunciones.csv --encoding latin-1 --delimitador ';'
 ```
 
-El CSV por defecto es UTF-8 con o sin BOM y separador punto y coma. El diccionario `COLUMNAS` al inicio de `observatorio/management/commands/importar_deis.py` permite adaptar estos encabezados al archivo descargado:
+Ambos comandos comparten el detector de CSV, TXT y ZIP. Prueban UTF-8 con BOM opcional y luego Latin-1. Admiten punto y coma, coma, barra vertical o tabulador. Se usan alias para año o fecha de defunción, comuna de residencia, sexo, edad, unidad de edad y causa básica. El diccionario `COLUMNAS` en `observatorio/deis.py` contiene los nombres reconocidos. Verifica que la unidad de edad del período use `1` para años y `2`, `3`, `4` para meses, días y horas. Si importas manualmente una publicación preliminar, añade `--preliminar`.
 
-| Columna | Contenido |
-| --- | --- |
-| `ANO_DEF` | Año de defunción |
-| `COMUNA_RESIDENCIA` | Código de comuna de residencia. Arica corresponde a `15101` |
-| `SEXO` | `1` masculino, `2` femenino u otros valores para desconocido |
-| `EDAD_CANT` | Cantidad de unidades de edad |
-| `EDAD_TIPO` | `1` años, `2` meses, `3` días, `4` horas. Contrasta con el diccionario del archivo |
-| `DIAG1` | Causa básica CIE-10, con o sin subcategoría decimal |
-
-La importación guarda solo los conteos por año, sexo, tramo etario y grupo permitido. Una ausencia de agregado DEIS aparece como `null` en la comparación anual. La prensa se refiere al lugar del evento y esta serie oficial, a la comuna de residencia. Los datos de prensa subestiman los casos reales. La referencia oficial es el DEIS.
+La importación guarda únicamente conteos para la comuna `15101`, agrupados por año, sexo, tramo etario y grupo de causa. La API y el Excel identifican los datos preliminares, que pueden cambiar con nuevas publicaciones. Una ausencia de agregado DEIS aparece como `null` en la comparación anual. La prensa se refiere al lugar del evento y esta serie oficial, a la comuna de residencia. Los datos de prensa subestiman los casos reales y el DEIS es la referencia oficial.
 
 ## API
 
@@ -119,7 +124,9 @@ Envía el token de acceso en la cabecera `Authorization: Bearer <access>`. El lo
 | GET, POST | `/api/medios/` | Solo staff |
 | PATCH | `/api/medios/<id>/` | Solo staff |
 | POST | `/api/pipeline/ejecutar/` | Solo staff. Hasta 2 búsquedas y 10 artículos, sujeto a límites inferiores en `.env`. Acepta `{"periodo":"w"}` o `{"desde":"2026-01-01","hasta":"2026-03-31"}`, hasta 366 días y sin fechas futuras. Sin body usa el periodo predeterminado |
-| GET, POST | `/api/fuentes/` | Solo staff. Lista o crea fuentes de listado |
+| GET | `/api/deis/estado/` | Última importación automática exitosa |
+| POST | `/api/deis/actualizar/` | Solo staff. Actualiza de forma síncrona |
+| GET, POST | `/api/fuentes/` | Solo staff. Lista o crea fuentes e informa el último error por página |
 | PATCH | `/api/fuentes/<id>/` | Solo staff. Edita una fuente |
 | POST | `/api/fuentes/<id>/probar/` | Solo staff. Comprueba la primera página sin crear artículos |
 | GET | `/api/busquedas/` | Solo staff. Últimas 100 llamadas Serper con consulta, término, medio, filtro, página, resultado y contadores de redirecciones |

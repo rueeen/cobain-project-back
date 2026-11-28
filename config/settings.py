@@ -98,3 +98,10 @@ TERMINOS_FILTRO = os.getenv(
     "TERMINOS_FILTRO",
     "suicid|se quito la vida|quitarse la vida|autoeliminacion|autoinfligid|atento contra su vida|atentar contra su vida",
 ).split("|")
+DEIS_URL_PLANTILLA = os.getenv(
+    "DEIS_URL_PLANTILLA",
+    "https://repositoriodeis.minsal.cl/DatosAbiertos/VITALES/DEFUNCIONES_FUENTE_DEIS_{desde}_{hasta}_{fecha}.zip",
+)
+DEIS_ANIO_DESDE = int(os.getenv("DEIS_ANIO_DESDE", "2024"))
+DEIS_ANIO_HASTA = int(os.getenv("DEIS_ANIO_HASTA", "2026"))
+DEIS_ACTUALIZAR_EN_PIPELINE = os.getenv("DEIS_ACTUALIZAR_EN_PIPELINE", "False").lower() == "true"

@@ -111,15 +111,16 @@ def extraer_variables(cliente, texto):
     return validar(bloques[0].input)
 
 
-def analizar(descargador, textos=None, ids=None):
+def analizar(descargador, textos=None, ids=None, *, progreso=None):
     articulos = Articulo.objects.filter(estado=Articulo.Estado.DESCARGADO).select_related("medio")
     if ids is not None:
         articulos = articulos.filter(pk__in=ids)
     resumen = {"analizados": 0, "descartados": 0, "errores_analisis": 0,
                "casos_creados": 0, "duplicados": 0}
+    articulos = list(articulos.order_by("pk"))
     with ExitStack() as recursos:
         cliente = None
-        for articulo in articulos.order_by("pk"):
+        for numero, articulo in enumerate(articulos, 1):
             filtro = Articulo.objects.filter(pk=articulo.pk, estado=Articulo.Estado.DESCARGADO)
             texto = textos.pop(articulo.pk, None) if textos is not None else None
             if marcar_duplicado(articulo, filtro, articulo.hash_texto):
@@ -136,6 +137,8 @@ def analizar(descargador, textos=None, ids=None):
                     texto, _ = descargador.extraer(articulo)
                 if huella(texto) != articulo.hash_texto:
                     raise ErrorArticulo("contenido_cambiado", temporal=True)
+                if progreso:
+                    progreso(f"Analizando con Claude {numero}/{len(articulos)}…")
                 datos = extraer_variables(cliente, texto)
             except ErrorArticulo as error:
                 resumen["errores_analisis"] += registrar_error(articulo, filtro, error.codigo, error.temporal)
