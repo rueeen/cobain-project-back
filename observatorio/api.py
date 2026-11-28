@@ -13,6 +13,7 @@ from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .actualizacion_deis import actualizar_deis, resumen_actualizacion, ultima_actualizacion
 from .articulos import ErrorArticulo
 from .busqueda import PERIODOS, construir_tbs
 from .estadisticas import estadisticas
@@ -191,8 +192,8 @@ class FuenteListadoSerializer(serializers.ModelSerializer):
         model = FuenteListado
         fields = ("id", "medio", "medio_nombre", "activa", "tipo", "url_listado", "patron_paginacion",
                   "patron_articulo", "max_paginas_diario", "max_paginas_historico",
-                  "ultima_lectura", "ultimo_estado")
-        read_only_fields = ("ultima_lectura", "ultimo_estado")
+                  "ultima_lectura", "ultimo_estado", "ultimo_error_detalle")
+        read_only_fields = ("ultima_lectura", "ultimo_estado", "ultimo_error_detalle")
 
     def validate(self, attrs):
         campos = ("medio", "url_listado", "patron_paginacion", "patron_articulo")
@@ -266,3 +267,19 @@ class Excel(APIView):
             archivo.close()
             raise
         return FileResponse(archivo, as_attachment=True, filename=nombre_excel())
+
+
+class EstadoDEIS(APIView):
+    def get(self, request):
+        ultima = ultima_actualizacion()
+        return Response(resumen_actualizacion(ultima) if ultima else None)
+
+
+class ActualizarDEIS(APIView):
+    permission_classes = (IsAdminUser,)
+
+    def post(self, request):
+        try:
+            return Response(actualizar_deis())
+        except CommandError as error:
+            return Response({"detail": str(error)}, status=503)

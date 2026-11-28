@@ -8,11 +8,11 @@ from .models import Articulo, resolver_alias
 def oficiales_por_alias(oficiales, categorias):
     conteo = Counter()
     for fila in oficiales.values(
-        "anio", "comuna_codigo", "sexo", "tramo_etario", "grupo_cie10",
+        "anio", "comuna_codigo", "sexo", "tramo_etario", "grupo_cie10", "preliminar",
     ).annotate(total=Sum("cantidad")):
         alias = resolver_alias(fila["grupo_cie10"], categorias)
-        conteo[fila["anio"], fila["comuna_codigo"], fila["sexo"], fila["tramo_etario"], alias] += fila["total"]
-    return [(*grupo, cantidad) for grupo, cantidad in sorted(conteo.items())]
+        conteo[fila["anio"], fila["comuna_codigo"], fila["sexo"], fila["tramo_etario"], alias, fila["preliminar"]] += fila["total"]
+    return [(*grupo[:-1], cantidad, grupo[-1]) for grupo, cantidad in sorted(conteo.items())]
 
 
 def estadisticas(casos, oficiales, articulos, categorias):
@@ -31,6 +31,7 @@ def estadisticas(casos, oficiales, articulos, categorias):
         fila["anio"]: fila["total"]
         for fila in oficiales.values("anio").annotate(total=Sum("cantidad"))
     }
+    preliminares = set(oficiales.filter(preliminar=True).values_list("anio", flat=True))
     por_medio = []
     for fila in articulos.filter(estado=Articulo.Estado.ANALIZADO).values(
         "medio_id", "medio__nombre", "medio__tipo"
@@ -47,7 +48,7 @@ def estadisticas(casos, oficiales, articulos, categorias):
         })
     return {
         "por_anio": [
-            {"anio": anio, "prensa": prensa[anio], "deis": deis.get(anio)}
+            {"anio": anio, "prensa": prensa[anio], "deis": deis.get(anio), "deis_preliminar": anio in preliminares}
             for anio in sorted(prensa.keys() | deis.keys(), key=lambda anio: (anio is None, anio))
         ],
         "por_tramo": [{"tramo": tramo, "cantidad": n} for tramo, n in sorted(tramos.items())],

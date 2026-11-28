@@ -1,7 +1,7 @@
 from django.contrib import admin
 
 from .models import (
-    AliasCategoria, Articulo, RegistroBusqueda, Caso, ConsultaBusqueda,
+    ActualizacionDEIS, AliasCategoria, Articulo, RegistroBusqueda, Caso, ConsultaBusqueda,
     DatoOficialDEIS, EjecucionPipeline, FuenteListado, Medio,
 )
 
@@ -25,6 +25,7 @@ class SoloSuperusuario(admin.ModelAdmin):
 
 admin.site.register(AliasCategoria, SoloSuperusuario)
 admin.site.register(DatoOficialDEIS, SoloSuperusuario)
+admin.site.register(ActualizacionDEIS, SoloSuperusuario)
 
 
 @admin.register(Caso)
@@ -55,4 +56,4 @@ admin.site.register([Medio, ConsultaBusqueda, RegistroBusqueda, EjecucionPipelin
 class FuenteListadoAdmin(admin.ModelAdmin):
     list_display = ("url_listado", "medio", "tipo", "activa", "ultima_lectura", "ultimo_estado")
     list_filter = ("activa", "tipo")
-    readonly_fields = ("ultima_lectura", "ultimo_estado", "avance_historico")
+    readonly_fields = ("ultima_lectura", "ultimo_estado", "ultimo_error_detalle", "avance_historico")

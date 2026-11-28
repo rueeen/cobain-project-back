@@ -15,7 +15,11 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         filtros = {campo: options[campo] for campo in ("periodo", "desde", "hasta")}
-        resumen = ejecutar_pipeline(options["limite"], **filtros)
+        def progreso(mensaje):
+            self.stdout.write(mensaje)
+            self.stdout.flush()
+
+        resumen = ejecutar_pipeline(options["limite"], progreso=progreso, **filtros)
         if resumen.get("mensaje"):
             self.stdout.write(resumen["mensaje"])
-        self.stdout.write(json.dumps(resumen, ensure_ascii=False))
+        progreso(json.dumps(resumen, ensure_ascii=False))

@@ -39,8 +39,6 @@ def leer_html(descargador, fuente, pagina):
             return [], url
         url = fuente.patron_paginacion.replace("{n}", str(pagina))
     estado, contenido, origen = descargador.leer(url, fuente.medio)
-    if estado in {404, 410} and pagina > 1:
-        return [], origen
     if estado != 200:
         raise error_http(estado)
     parser = EnlacesHTML()

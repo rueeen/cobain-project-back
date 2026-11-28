@@ -40,15 +40,21 @@ def guardar_notas(fuente, notas):
     return nuevos, ids
 
 
-def fechar_notas(fuente, notas, descargador, desde, hasta, resumen):
+def fechar_notas(fuente, notas, descargador, desde, hasta, resumen, progreso=None):
     existentes = Articulo.objects.in_bulk((url for url, _ in notas), field_name="url")
     fechas = []
+    por_fechar = sum(not (fecha or (url in existentes and existentes[url].fecha_publicacion))
+                     for url, fecha in notas)
+    descargas = 0
     seleccion = []
     preextraidos = {}
     for url, fecha in notas:
         articulo = existentes.get(url)
         fecha = fecha or (articulo.fecha_publicacion if articulo else None)
         if fecha is None:
+            descargas += 1
+            if progreso and (descargas == 1 or descargas % 10 == 0 or descargas == por_fechar):
+                progreso(f"Descargando {descargas}/{por_fechar}… (buscando fecha)")
             try:
                 texto, fecha = descargador.extraer(articulo or Articulo(url=url, medio=fuente.medio))
             except (OSError, ValueError, requests.RequestException):
@@ -74,10 +80,10 @@ def guardar_avance(fuente, rango, pagina, completo):
             actual.save(update_fields=["avance_historico"])
 
 
-def leer_listados(descargador, fuentes, resumen, *, desde=None, hasta=None, procesar=None):
+def leer_listados(descargador, fuentes, resumen, *, desde=None, hasta=None, procesar=None, progreso=None):
     historico = desde is not None
     rango = f"{desde}:{hasta}" if historico else None
-    for fuente in fuentes:
+    for numero, fuente in enumerate(fuentes, 1):
         avance = fuente.avance_historico.get(rango, {}) if historico else {}
         if avance.get("completo"):
             continue
@@ -86,6 +92,7 @@ def leer_listados(descargador, fuentes, resumen, *, desde=None, hasta=None, proc
         if inicio > tope:
             continue
         estado = "ok"
+        detalle = ""
         resumen["fuentes_leidas"] += 1
         try:
             for pagina in range(inicio, tope + 1):
@@ -94,10 +101,13 @@ def leer_listados(descargador, fuentes, resumen, *, desde=None, hasta=None, proc
                 seleccion, preextraidos, anteriores = notas, {}, False
                 if historico:
                     seleccion, preextraidos, anteriores = fechar_notas(
-                        fuente, notas, descargador, desde, hasta, resumen,
+                        fuente, notas, descargador, desde, hasta, resumen, progreso,
                     )
                 nuevos, ids = guardar_notas(fuente, seleccion)
                 resumen["urls_nuevas_listados"] += nuevos
+                if progreso:
+                    progreso(f"Fuente {numero}/{len(fuentes)} · {fuente.medio.nombre} · "
+                             f"página {pagina} · {nuevos} notas nuevas")
                 if historico:
                     if ids:
                         procesar(ids, preextraidos)
@@ -109,8 +119,13 @@ def leer_listados(descargador, fuentes, resumen, *, desde=None, hasta=None, proc
                     break
         except (OSError, ValueError, requests.RequestException, re.error) as error:
             estado = error.codigo if isinstance(error, ErrorArticulo) else "error_lectura"
+            if isinstance(error, ErrorArticulo):
+                causa = f"HTTP {error.http}" if error.http else error.codigo
+            else:
+                causa = type(error).__name__
+            detalle = f"p{pagina}: {causa}"[:200]
             resumen["errores_fuente"] += 1
         finally:
             FuenteListado.objects.filter(pk=fuente.pk).update(
-                ultima_lectura=timezone.now(), ultimo_estado=estado,
+                ultima_lectura=timezone.now(), ultimo_estado=estado, ultimo_error_detalle=detalle,
             )
