@@ -25,3 +25,6 @@ class Command(BaseCommand):
             raise CommandError(f"No se pudo abrir el archivo DEIS ({type(error).__name__}).") from None
         guardar_deis(resumen, conteo, options["preliminar"])
         self.stdout.write(f"Defunciones incluidas: {resumen['defunciones_incluidas']}. Grupos: {resumen['grupos']}.")
+        self.stdout.write(f"Causas X no reconocidas: {resumen['causa_x_no_reconocida']}.")
+        if resumen["causa_x_no_reconocida"]:
+            self.stdout.write("Ejemplos: " + ", ".join(resumen["ejemplos_causa_x_no_reconocida"]))

@@ -126,6 +126,7 @@ class ApiTest(TestCase):
                     self.assertNotIn(b"X69", contenido)
 
 
+@override_settings(DEIS_ACTUALIZAR_EN_PIPELINE=False)
 class PipelineTest(TestCase):
     def setUp(self):
         FuenteListado.objects.update(activa=False)
@@ -265,6 +266,7 @@ class DuplicadosTest(TestCase):
         self.assertEqual(deduplicar()["casos_fusionados"], 0)
 
 
+@override_settings(DEIS_ACTUALIZAR_EN_PIPELINE=False)
 class PipelineManualTest(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -468,6 +470,7 @@ class PipelineFechasTest(TestCase):
 
 
 @override_settings(SERPER_ACTIVO=True, SERPER_API_KEY="simulada", FRECUENCIA_BUSQUEDA_DIAS=7)
+@override_settings(DEIS_ACTUALIZAR_EN_PIPELINE=False)
 class RotacionTest(TestCase):
     def setUp(self):
         FuenteListado.objects.update(activa=False)
@@ -552,6 +555,7 @@ class CostoHistoricoTest(TestCase):
 
 
 @override_settings(SERPER_ACTIVO=False, ANTHROPIC_API_KEY="simulada")
+@override_settings(DEIS_ACTUALIZAR_EN_PIPELINE=False)
 class FuentesDirectasTest(TestCase):
     @classmethod
     def setUpTestData(cls):

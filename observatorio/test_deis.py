@@ -118,3 +118,38 @@ class ActualizacionDEISTest(TestCase):
         api.force_authenticate(user=get_user_model().objects.create_user(username="operador", is_staff=True))
         self.assertEqual(api.post("/api/deis/actualizar/").status_code, 200)
         actualizar.assert_called_once()
+
+    @patch("observatorio.actualizacion_deis.requests.Session.get")
+    def test_importa_cuatro_defunciones_de_arica_con_variantes_cie10(self, get):
+        csv = (
+            "AÑO;COMUNA;SEXO;EDAD;TIPO_EDAD;DIAG1\n"
+            "2026;15101;1;30;1;X700\n"
+            "2026;15101;1;30;1;X68X\n"
+            "2026;15101;1;30;1;X80X\n"
+            "2026;15101;1;30;1;X80.X\n"
+            "2026;13101;1;30;1;X70\n"
+            "2026;15101;1;30;1;I219\n"
+        )
+        get.return_value = respuesta(200, preparar_zip(csv))
+        resumen = actualizar_deis(url=URL)
+        self.assertEqual(resumen["defunciones_incluidas"], 4)
+        self.assertEqual(resumen["causa_x_no_reconocida"], 0)
+        self.assertEqual(list(DatoOficialDEIS.objects.order_by("grupo_cie10").values_list(
+            "grupo_cie10", "cantidad",
+        )), [("X68", 1), ("X70", 1), ("X80", 2)])
+
+    @patch("observatorio.actualizacion_deis.requests.Session.get")
+    def test_prefiere_categoria_y_registra_solo_x_de_arica_no_reconocidas(self, get):
+        csv = (
+            "AÑO;COMUNA;SEXO;EDAD;TIPO_EDAD;CODIGO_CATEGORIA_DIAG1;CODIGO_SUBCATEGORIA_DIAG1\n"
+            "2026;15101;1;30;1;x 80-;X70\n"
+            "2026;13101;1;30;1;X99;X70\n"
+        ) + "".join(f"2026;15101;1;30;1;X9{n};X70\n" for n in range(6))
+        get.return_value = respuesta(200, preparar_zip(csv))
+        salida = StringIO()
+        call_command("actualizar_deis", "--url", URL, stdout=salida)
+        resumen = json.loads(salida.getvalue())
+        self.assertEqual(DatoOficialDEIS.objects.get().grupo_cie10, "X80")
+        self.assertEqual(resumen["causa_x_no_reconocida"], 6)
+        self.assertEqual(resumen["ejemplos_causa_x_no_reconocida"], ["X90", "X91", "X92", "X93", "X94"])
+        self.assertEqual(ActualizacionDEIS.objects.get().causa_x_no_reconocida, 6)

@@ -92,9 +92,9 @@ python manage.py actualizar_deis --dias-atras 14
 python manage.py actualizar_deis --url 'https://repositoriodeis.minsal.cl/DatosAbiertos/VITALES/DEFUNCIONES_FUENTE_DEIS_2024_2026_24112026.zip' --solo-columnas
 ```
 
-Ajusta `DEIS_URL_PLANTILLA`, `DEIS_ANIO_DESDE` y `DEIS_ANIO_HASTA` cuando cambie la publicación. Usa `--forzar` para volver a importar una URL registrada. `--solo-columnas` inspecciona el archivo, el formato y hasta tres filas limitadas a las columnas mapeadas, sin modificar la base. El entorno de desarrollo recibió un 403 del proxy al intentar acceder al ZIP de ejemplo. En una red restringida se requiere acceso a `repositoriodeis.minsal.cl`.
+Ajusta `DEIS_URL_PLANTILLA`, `DEIS_ANIO_DESDE` y `DEIS_ANIO_HASTA` cuando cambie la publicación. Usa `--forzar` para volver a importar una URL registrada y recalcular los conteos si se importó antes de la corrección de códigos CIE-10. `--solo-columnas` inspecciona el archivo, el formato y hasta tres filas limitadas a las columnas mapeadas, sin modificar la base. El entorno de desarrollo recibió un 403 del proxy al intentar acceder al ZIP de ejemplo. En una red restringida se requiere acceso a `repositoriodeis.minsal.cl`.
 
-En PythonAnywhere conviene programar `cd ~/observatorio-arica-back && .venv/bin/python manage.py actualizar_deis` como Scheduled Task semanal. Si prefieres usar la misma tarea diaria del pipeline, activa `DEIS_ACTUALIZAR_EN_PIPELINE=True` y el paso comprueba que hayan pasado siete días desde la última importación exitosa. El endpoint de actualización ejecuta la descarga de forma síncrona, por lo que un ZIP grande puede superar el tiempo máximo de una petición web.
+En PythonAnywhere conviene programar `cd ~/observatorio-arica-back && .venv/bin/python manage.py actualizar_deis` como Scheduled Task semanal. El pipeline diario comprueba por defecto que hayan pasado siete días desde la última importación exitosa. Si programas una tarea semanal independiente, puedes desactivar el paso del pipeline con `DEIS_ACTUALIZAR_EN_PIPELINE=False`. El endpoint de actualización ejecuta la descarga de forma síncrona, por lo que un ZIP grande puede superar el tiempo máximo de una petición web.
 
 ### Años consolidados 2016–2023
 
