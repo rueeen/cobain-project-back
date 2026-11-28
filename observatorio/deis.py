@@ -4,7 +4,7 @@ import io
 import re
 import unicodedata
 import zipfile
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import PurePosixPath
@@ -23,6 +23,7 @@ COLUMNAS = {
     "edad": ("EDAD_CANT", "EDAD_CANTIDAD", "EDAD"),
     "unidad_edad": ("EDAD_TIPO", "TIPO_EDAD"),
     "causa": ("CODIGO_CATEGORIA_DIAG1", "DIAG1", "CODIGO_SUBCATEGORIA_DIAG1", "CAUSA_BASICA", "COD_CAUSA"),
+    "causa_externa": ("CODIGO_CATEGORIA_DIAG2", "CODIGO_SUBCATEGORIA_DIAG2", "DIAG2"),
 }
 COMUNA = 15101
 SEXOS_DEIS = {
@@ -130,47 +131,108 @@ def anio_de_fila(datos):
     return anio
 
 
-def leer_filas(lector, mapeo, solo_columnas):
-    conteo = Counter()
-    anios = set()
+def normalizar_causa(causa):
+    return re.sub(r"[\s.-]+", "", causa.upper())[:3]
+
+
+def es_arica(datos):
+    comuna = datos["comuna"]
+    return comuna.isdecimal() and int(comuna) == COMUNA
+
+
+def nueva_estadistica_anual():
+    return {
+        "filas_arica": 0,
+        "arica_x60_x84_diag1": 0,
+        "arica_x60_x84_diag2": 0,
+        "arica_causas_externas_diag2": Counter(),
+    }
+
+
+def leer_ejemplos(lector, mapeo):
     ejemplos = []
-    filas_leidas = 0
-    causa_x_no_reconocida = 0
-    ejemplos_causa_x = []
+    ejemplos_arica = []
+    con_diag2 = "causa_externa" in mapeo
+    for datos in filas_mapeadas(lector, mapeo):
+        if len(ejemplos) < 3:
+            ejemplos.append(datos)
+        if con_diag2 and len(ejemplos_arica) < 3 and es_arica(datos):
+            diag2 = normalizar_causa(datos["causa_externa"])
+            if diag2.startswith(("V", "W", "X", "Y")):
+                ejemplos_arica.append({
+                    "anio": leer_anio(datos, lector.line_num),
+                    "sexo": datos["sexo"], "edad": datos["edad"], "unidad_edad": datos["unidad_edad"],
+                    "diag1": normalizar_causa(datos["causa"]), "diag2": diag2,
+                })
+        if len(ejemplos) == 3 and (not con_diag2 or len(ejemplos_arica) == 3):
+            break
+    return {"filas": ejemplos, "filas_arica_diag2": ejemplos_arica}
+
+
+def filas_mapeadas(lector, mapeo):
     for fila in lector:
         if None in fila or any(fila[columna] is None for columna in mapeo.values()):
             raise CommandError(f"Fila incompleta o desalineada: {lector.line_num}.")
-        datos = {campo: fila[columna].strip() for campo, columna in mapeo.items()}
+        yield {campo: fila[columna].strip() for campo, columna in mapeo.items()}
+
+
+def leer_anio(datos, numero_fila):
+    try:
+        return anio_de_fila(datos)
+    except ValueError:
+        raise CommandError(f"Año o fecha DEIS inválidos en la fila {numero_fila}.") from None
+
+
+def leer_filas(lector, mapeo):
+    conteo = Counter()
+    por_anio = defaultdict(nueva_estadistica_anual)
+    filas_leidas = 0
+    causa_x_no_reconocida = 0
+    ejemplos_causa_x = []
+    for datos in filas_mapeadas(lector, mapeo):
         filas_leidas += 1
-        if solo_columnas:
-            ejemplos.append(datos)
-            if len(ejemplos) == 3:
-                break
+        anio = leer_anio(datos, lector.line_num)
+        estadistica = por_anio[str(anio)]
+        if not es_arica(datos):
             continue
-        try:
-            anio = anio_de_fila(datos)
-        except ValueError:
-            raise CommandError(f"Año o fecha DEIS inválidos en la fila {lector.line_num}.") from None
-        anios.add(anio)
-        comuna = datos["comuna"]
-        if not comuna.isdecimal() or int(comuna) != COMUNA:
-            continue
-        causa = datos["causa"]
-        grupo = re.sub(r"[\s.-]+", "", causa.upper())[:3]
+        diag1 = normalizar_causa(datos["causa"])
+        diag2 = normalizar_causa(datos.get("causa_externa", ""))
+        estadistica["filas_arica"] += 1
+        estadistica["arica_x60_x84_diag1"] += bool(re.fullmatch(CIE10, diag1))
+        estadistica["arica_x60_x84_diag2"] += bool(re.fullmatch(CIE10, diag2))
+        if re.fullmatch(r"[VWXY][0-9]{2}", diag2):
+            estadistica["arica_causas_externas_diag2"][diag2] += 1
+
+        usa_diag2 = diag2.startswith(("V", "W", "X", "Y"))
+        grupo = diag2 if usa_diag2 else diag1
         if not re.fullmatch(CIE10, grupo):
             if grupo.startswith("X"):
                 causa_x_no_reconocida += 1
                 if len(ejemplos_causa_x) < 5:
+                    causa = datos["causa_externa" if usa_diag2 else "causa"]
                     ejemplo = re.sub(r"[^A-Za-z0-9 .-]", "", causa)[:32]
                     if ejemplo not in ejemplos_causa_x:
                         ejemplos_causa_x.append(ejemplo)
             continue
         sexo = SEXOS_DEIS.get(datos["sexo"].casefold(), "Sin dato")
         tramo = tramo_etario(edad_en_anios(datos["edad"], datos["unidad_edad"]))
-        conteo[anio, sexo, tramo, grupo[:3]] += 1
-    diagnostico = {"causa_x_no_reconocida": causa_x_no_reconocida,
-                   "ejemplos_causa_x_no_reconocida": ejemplos_causa_x}
-    return filas_leidas, anios, conteo, ejemplos, diagnostico
+        conteo[anio, sexo, tramo, grupo] += 1
+    if not por_anio:
+        raise CommandError("El archivo no contiene defunciones.")
+    avisos = []
+    for anio, estadistica in sorted(por_anio.items()):
+        estadistica["arica_causas_externas_diag2"] = dict(
+            estadistica["arica_causas_externas_diag2"].most_common(10)
+        )
+        if not estadistica["filas_arica"]:
+            avisos.append(f"No se encontraron filas de la comuna 15101 en {anio}; revisa la columna de comuna.")
+    resumen = {
+        "filas_leidas": filas_leidas, "defunciones_incluidas": sum(conteo.values()),
+        "anios": sorted(map(int, por_anio)), "grupos": len(conteo), "diagnostico_por_anio": dict(por_anio),
+        "causa_x_no_reconocida": causa_x_no_reconocida,
+        "ejemplos_causa_x_no_reconocida": ejemplos_causa_x, "mensaje": " ".join(avisos),
+    }
+    return resumen, conteo
 
 
 def leer_deis(archivo, nombre, *, encoding=None, delimitador=None, exigir_zip=False, solo_columnas=False):
@@ -184,7 +246,10 @@ def leer_deis(archivo, nombre, *, encoding=None, delimitador=None, exigir_zip=Fa
                         lector = csv.DictReader(texto, delimiter=separador, strict=True)
                         columnas = lector.fieldnames or []
                         mapeo = mapear_columnas(columnas)
-                        filas, anios, conteo, ejemplos, diagnostico = leer_filas(lector, mapeo, solo_columnas)
+                        if solo_columnas:
+                            ejemplos = leer_ejemplos(lector, mapeo)
+                        else:
+                            resumen, conteo = leer_filas(lector, mapeo)
                     finally:
                         texto.detach()
                     break
@@ -197,11 +262,8 @@ def leer_deis(archivo, nombre, *, encoding=None, delimitador=None, exigir_zip=Fa
         raise CommandError(f"No se pudo leer la base DEIS ({type(error).__name__}).") from None
     if solo_columnas:
         return {"archivo": interno, "encoding": detectado, "delimitador": separador,
-                "columnas_detectadas": columnas, "mapeo": mapeo, "filas": ejemplos}
-    if not anios:
-        raise CommandError("El archivo no contiene defunciones.")
-    resumen = {"filas_leidas": filas, "defunciones_incluidas": sum(conteo.values()),
-               "anios": sorted(anios), "columnas_detectadas": columnas, "grupos": len(conteo), **diagnostico}
+                "columnas_detectadas": columnas, "mapeo": mapeo, **ejemplos}
+    resumen["columnas_detectadas"] = columnas
     return resumen, conteo
 
 

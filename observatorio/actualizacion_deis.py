@@ -99,6 +99,7 @@ def resumen_actualizacion(actualizacion):
         "filas_leidas": actualizacion.filas_leidas,
         "defunciones_incluidas": actualizacion.defunciones_incluidas,
         "causa_x_no_reconocida": actualizacion.causa_x_no_reconocida,
+        "diagnostico_por_anio": actualizacion.diagnostico_por_anio,
         "columnas_detectadas": actualizacion.columnas_detectadas, "preliminar": actualizacion.preliminar,
         "mensaje": actualizacion.mensaje,
     }
@@ -119,7 +120,7 @@ def actualizar_deis(url=None, dias_atras=21, solo_columnas=False, forzar=False):
                 previa = ActualizacionDEIS.objects.filter(url=url, estado="ok").order_by("-pk").first()
                 if previa:
                     return {**resumen_actualizacion(previa), "estado": "sin_cambios",
-                            "mensaje": "Esta publicación DEIS ya fue importada."}
+                            "mensaje": f"Esta publicación DEIS ya fue importada. {previa.mensaje}".strip()}
             with TemporaryFile() as archivo:
                 descargar_zip(sesion, url, archivo)
                 datos = leer_deis(
@@ -132,8 +133,8 @@ def actualizar_deis(url=None, dias_atras=21, solo_columnas=False, forzar=False):
                 guardar_deis(resumen, conteo, preliminar=True)
                 actualizacion = ActualizacionDEIS.objects.create(
                     url=url, fecha_publicacion=fecha, estado="ok", preliminar=True,
-                    mensaje="Publicación DEIS importada.",
-                    **{clave: valor for clave, valor in resumen.items() if clave not in {"grupos", "ejemplos_causa_x_no_reconocida"}},
+                    mensaje=f'Publicación DEIS importada. {resumen["mensaje"]}'.strip(),
+                    **{clave: valor for clave, valor in resumen.items() if clave not in {"grupos", "ejemplos_causa_x_no_reconocida", "mensaje"}},
                 )
             resultado = resumen_actualizacion(actualizacion)
             if resumen["causa_x_no_reconocida"]:
