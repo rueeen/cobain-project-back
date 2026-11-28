@@ -104,4 +104,4 @@ DEIS_URL_PLANTILLA = os.getenv(
 )
 DEIS_ANIO_DESDE = int(os.getenv("DEIS_ANIO_DESDE", "2024"))
 DEIS_ANIO_HASTA = int(os.getenv("DEIS_ANIO_HASTA", "2026"))
-DEIS_ACTUALIZAR_EN_PIPELINE = os.getenv("DEIS_ACTUALIZAR_EN_PIPELINE", "False").lower() == "true"
+DEIS_ACTUALIZAR_EN_PIPELINE = os.getenv("DEIS_ACTUALIZAR_EN_PIPELINE", "True").lower() == "true"

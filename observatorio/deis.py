@@ -22,7 +22,7 @@ COLUMNAS = {
     "sexo": ("SEXO", "GLOSA_SEXO", "SEXO_NOMBRE"),
     "edad": ("EDAD_CANT", "EDAD_CANTIDAD", "EDAD"),
     "unidad_edad": ("EDAD_TIPO", "TIPO_EDAD"),
-    "causa": ("DIAG1", "CODIGO_CATEGORIA_DIAG1", "CODIGO_SUBCATEGORIA_DIAG1", "CAUSA_BASICA", "COD_CAUSA"),
+    "causa": ("CODIGO_CATEGORIA_DIAG1", "DIAG1", "CODIGO_SUBCATEGORIA_DIAG1", "CAUSA_BASICA", "COD_CAUSA"),
 }
 COMUNA = 15101
 SEXOS_DEIS = {
@@ -135,6 +135,8 @@ def leer_filas(lector, mapeo, solo_columnas):
     anios = set()
     ejemplos = []
     filas_leidas = 0
+    causa_x_no_reconocida = 0
+    ejemplos_causa_x = []
     for fila in lector:
         if None in fila or any(fila[columna] is None for columna in mapeo.values()):
             raise CommandError(f"Fila incompleta o desalineada: {lector.line_num}.")
@@ -151,15 +153,24 @@ def leer_filas(lector, mapeo, solo_columnas):
             raise CommandError(f"Año o fecha DEIS inválidos en la fila {lector.line_num}.") from None
         anios.add(anio)
         comuna = datos["comuna"]
-        grupo = datos["causa"].upper()
         if not comuna.isdecimal() or int(comuna) != COMUNA:
             continue
-        if not re.fullmatch(r"X\d{2}(?:\.?[0-9])?", grupo) or not re.fullmatch(CIE10, grupo[:3]):
+        causa = datos["causa"]
+        grupo = re.sub(r"[\s.-]+", "", causa.upper())[:3]
+        if not re.fullmatch(CIE10, grupo):
+            if grupo.startswith("X"):
+                causa_x_no_reconocida += 1
+                if len(ejemplos_causa_x) < 5:
+                    ejemplo = re.sub(r"[^A-Za-z0-9 .-]", "", causa)[:32]
+                    if ejemplo not in ejemplos_causa_x:
+                        ejemplos_causa_x.append(ejemplo)
             continue
         sexo = SEXOS_DEIS.get(datos["sexo"].casefold(), "Sin dato")
         tramo = tramo_etario(edad_en_anios(datos["edad"], datos["unidad_edad"]))
         conteo[anio, sexo, tramo, grupo[:3]] += 1
-    return filas_leidas, anios, conteo, ejemplos
+    diagnostico = {"causa_x_no_reconocida": causa_x_no_reconocida,
+                   "ejemplos_causa_x_no_reconocida": ejemplos_causa_x}
+    return filas_leidas, anios, conteo, ejemplos, diagnostico
 
 
 def leer_deis(archivo, nombre, *, encoding=None, delimitador=None, exigir_zip=False, solo_columnas=False):
@@ -173,7 +184,7 @@ def leer_deis(archivo, nombre, *, encoding=None, delimitador=None, exigir_zip=Fa
                         lector = csv.DictReader(texto, delimiter=separador, strict=True)
                         columnas = lector.fieldnames or []
                         mapeo = mapear_columnas(columnas)
-                        filas, anios, conteo, ejemplos = leer_filas(lector, mapeo, solo_columnas)
+                        filas, anios, conteo, ejemplos, diagnostico = leer_filas(lector, mapeo, solo_columnas)
                     finally:
                         texto.detach()
                     break
@@ -190,7 +201,7 @@ def leer_deis(archivo, nombre, *, encoding=None, delimitador=None, exigir_zip=Fa
     if not anios:
         raise CommandError("El archivo no contiene defunciones.")
     resumen = {"filas_leidas": filas, "defunciones_incluidas": sum(conteo.values()),
-               "anios": sorted(anios), "columnas_detectadas": columnas, "grupos": len(conteo)}
+               "anios": sorted(anios), "columnas_detectadas": columnas, "grupos": len(conteo), **diagnostico}
     return resumen, conteo
 
 

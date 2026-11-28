@@ -98,6 +98,7 @@ def resumen_actualizacion(actualizacion):
         "fecha_descarga": actualizacion.fecha_descarga.isoformat(), "anios": actualizacion.anios,
         "filas_leidas": actualizacion.filas_leidas,
         "defunciones_incluidas": actualizacion.defunciones_incluidas,
+        "causa_x_no_reconocida": actualizacion.causa_x_no_reconocida,
         "columnas_detectadas": actualizacion.columnas_detectadas, "preliminar": actualizacion.preliminar,
         "mensaje": actualizacion.mensaje,
     }
@@ -132,9 +133,12 @@ def actualizar_deis(url=None, dias_atras=21, solo_columnas=False, forzar=False):
                 actualizacion = ActualizacionDEIS.objects.create(
                     url=url, fecha_publicacion=fecha, estado="ok", preliminar=True,
                     mensaje="Publicación DEIS importada.",
-                    **{clave: valor for clave, valor in resumen.items() if clave != "grupos"},
+                    **{clave: valor for clave, valor in resumen.items() if clave not in {"grupos", "ejemplos_causa_x_no_reconocida"}},
                 )
-            return resumen_actualizacion(actualizacion)
+            resultado = resumen_actualizacion(actualizacion)
+            if resumen["causa_x_no_reconocida"]:
+                resultado["ejemplos_causa_x_no_reconocida"] = resumen["ejemplos_causa_x_no_reconocida"]
+            return resultado
     except (CommandError, OSError, requests.RequestException) as error:
         mensaje = str(error) if isinstance(error, CommandError) else f"Error de red o archivo ({type(error).__name__})."
         if url and not solo_columnas:
