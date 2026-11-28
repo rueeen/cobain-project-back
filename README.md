@@ -26,28 +26,65 @@ Las pruebas simulan Serper y Anthropic y usan una base de datos temporal. No req
 
 ## Ingesta y privacidad
 
+Tras actualizar una instalación existente, ejecuta `python manage.py migrate` y luego `python manage.py sembrar_consultas` para activar las consultas combinadas. La migración conserva las llamadas Serper históricas en el contador mensual. Esas filas carecen del detalle de la consulta. También normaliza URLs existentes y reúne las fuentes de los casos.
+
 Completa `SERPER_API_KEY` y `ANTHROPIC_API_KEY` en `.env` antes de ejecutar el pipeline. Configura `ANTHROPIC_MODEL` con un modelo disponible en tu cuenta que admita llamadas a herramientas. La plantilla incluye el identificador solicitado.
 
 ```bash
 python manage.py pipeline_completo
 ```
 
-`sembrar_consultas` es idempotente. Cada búsqueda usa Serper, crea pendientes para medios activos y registra los intentos para el resumen mensual. El máximo se controla con `MAX_BUSQUEDAS_POR_EJECUCION` y se puede reducir por ejecución con `--limite 5`. `MAX_ARTICULOS_POR_EJECUCION` limita el procesamiento a 30 artículos por defecto y también se aplica al comando de descarga. El pipeline da prioridad a los artículos ya descargados y usa el cupo restante para los pendientes. La tarea diaria usa los valores de `.env`. La ejecución manual por API admite hasta 2 búsquedas y 10 artículos, respetando cualquier límite inferior configurado. El pipeline registra el resultado de cada fase y presenta errores en sus contadores. Los artículos con estado `error` se pueden reintentar devolviéndolos a `pendiente` en el admin tras revisar la causa.
+`sembrar_consultas` es idempotente. Cada medio activo tiene una consulta combinada con términos unidos por `OR`. La siembra desactiva las consultas antiguas de un término y conserva su historial. Cada llamada a Serper queda registrada con sus resultados y su estado. El máximo se controla con `MAX_BUSQUEDAS_POR_EJECUCION` y se puede reducir por ejecución con `--limite 5`. `MAX_ARTICULOS_POR_EJECUCION` limita el procesamiento a 30 artículos por defecto y también se aplica al comando de descarga. El pipeline da prioridad a los artículos ya descargados y usa el cupo restante para los pendientes. La tarea diaria usa los valores de `.env`. La ejecución manual por API admite hasta 2 búsquedas y 10 artículos, respetando cualquier límite inferior configurado. El pipeline registra el resultado de cada fase y presenta errores en sus contadores. Los errores temporales se reintentan después de 1, 6 y 24 horas. Los errores permanentes quedan para revisión en el admin. Se conserva solo un código de error.
 
 Comandos individuales, en orden:
 
 ```bash
-python manage.py buscar_noticias --limite 5
+python manage.py buscar_noticias --limite 5 --periodo w
+python manage.py pipeline_completo --desde 2026-01-01 --hasta 2026-03-31
+python manage.py reintentar_errores
 python manage.py descargar_articulos
 python manage.py analizar_con_claude
 python manage.py deduplicar_casos
 python manage.py exportar_excel
 ```
 
-- Los títulos son etiquetas genéricas. Se conserva la ruta publicada por el medio, cuyo slug puede incluir información personal. Se eliminan fragmentos y parámetros, salvo el identificador numérico `p` de WordPress. Se omiten las portadas, búsquedas y páginas de etiquetas, categorías o autores.
-- La descarga respeta `robots.txt` y conserva metadatos y la huella SHA-256. El pipeline mantiene el texto en memoria y lo envía a Anthropic para extraer los campos autorizados. El proveedor recibe el texto fuente, que podría contener datos personales. Evalúa el tratamiento y la retención del proveedor antes de usar fuentes reales.
-- Si se ejecutan descarga y análisis por separado, el análisis vuelve a descargar el texto y comprueba la huella. Si cambió, el artículo pasa a `error`. Claude clasifica el método en un código CIE-10 cuando la nota lo menciona y devuelve solo ese código. API y Excel exportan únicamente el alias. Solo los superusuarios gestionan los rangos en el admin.
+- Los títulos son etiquetas genéricas. Se conserva la ruta publicada por el medio, cuyo slug puede incluir información personal. Las URLs se normalizan a HTTPS, sin `www.`, barra final ni variantes AMP. Se eliminan fragmentos y parámetros, salvo el identificador numérico `p` de WordPress. Se omiten las portadas, búsquedas y páginas de etiquetas, categorías o autores.
+- La descarga respeta `robots.txt` y conserva metadatos y la huella SHA-256. Si el mismo texto ya fue analizado o descartado, enlaza el artículo al original y agrega la fuente a sus casos sin volver a enviarlo a Claude. El pipeline mantiene el texto en memoria y lo envía a Anthropic para extraer los campos autorizados. El proveedor recibe el texto fuente, que podría contener datos personales. Evalúa el tratamiento y la retención del proveedor antes de usar fuentes reales.
+- Si se ejecutan descarga y análisis por separado, el análisis vuelve a descargar el texto y comprueba la huella. Si cambió, el artículo pasa a `error` y vuelve a la cola cuando vence su plazo de reintento. Claude clasifica el método en un código CIE-10 cuando la nota lo menciona y devuelve solo ese código. API y Excel exportan únicamente el alias. Solo los superusuarios gestionan los rangos en el admin.
 - La deduplicación compara casos de medios distintos con fecha cercana y el mismo sexo conocido. Edad, sector y categoría deben ser compatibles cuando ambos casos tienen el dato. Conserva el caso de mayor confianza y completa sus campos vacíos. La API y el Excel incluyen filas individuales con características demográficas, por lo que su acceso requiere usuarios autorizados y los informes deben manejarse como información de acceso restringido.
+
+## Medios iniciales
+
+| Medio | Dominio | Tipo | Sección |
+| --- | --- | --- | --- |
+| La Estrella de Arica | `estrellaarica.cl` | local | |
+| SoyChile (Arica) | `soychile.cl` | nacional | `/arica` |
+| El Morrocotudo | `elmorrocotudo.cl` | local | |
+| Radio Puerta Norte | `radiopuertanorte.cl` | local | |
+| G5 Noticias | `g5noticias.cl` | nacional | |
+| BioBioChile | `biobiochile.cl` | nacional | |
+| El Mostrador – Aquí Arica | `elmostrador.cl` | nacional | `/aqui-arica` |
+| 24 Horas (Arica) | `24horas.cl` | nacional | |
+| La Tercera | `latercera.com` | nacional | |
+| T13 | `t13.cl` | nacional | |
+| Cooperativa | `cooperativa.cl` | nacional | |
+| Radio U. de Chile | `radio.uchile.cl` | nacional | |
+
+El 28 de noviembre de 2026 se intentó consultar `robots.txt` en los 12 dominios. El proxy del entorno rechazó las conexiones, por lo que la disponibilidad y los permisos de descarga siguen sin verificar. Compruébalos en PythonAnywhere para las rutas de artículos y el agente `ObservatorioArica/1.0`. Puedes desactivar un medio en el admin si bloquea la descarga.
+
+## Fechas y consumo de búsquedas
+
+El pipeline diario usa `BUSQUEDA_PERIODO_DEFECTO=w` (última semana) si no recibe fechas explícitas. Puedes usar `--periodo d|w|m|y` para día, semana, mes o año, o indicar ambas fechas `--desde` y `--hasta`. `buscar_noticias` también acepta `--pagina`.
+
+El consumo diario es aproximadamente **una búsqueda por medio activo**, hasta `MAX_BUSQUEDAS_POR_EJECUCION`. Con los 12 medios iniciales activos y los valores predeterminados se esperan 12 llamadas diarias. Si un rango fijo ya tiene una página registrada con éxito, se omite. Las búsquedas relativas pueden repetirse.
+
+### Carga histórica
+
+```bash
+python manage.py carga_historica --desde 2020-01-01 --hasta 2026-11-30 --tramo trimestral --max-paginas 2
+```
+
+El comando estima el máximo de llamadas como rangos × consultas activas × páginas y muestra cuántas ya están registradas. Admite tramos `mensual`, `trimestral` y `anual`. Añade `--confirmar` para ejecutar la carga desde la consola. El límite diario de búsquedas no se aplica a esta operación. Cada tanda aplica `MAX_ARTICULOS_POR_EJECUCION` a la cola de artículos. Pide otra página solo si la anterior devolvió 10 resultados y creó al menos un artículo. Para reanudar, repite el comando con las mismas fechas y tramo. Se omiten las páginas exitosas y se sigue procesando la cola pendiente, que puede requerir ejecuciones adicionales si supera el cupo de una tanda.
 
 ## Datos oficiales del DEIS
 
@@ -85,7 +122,8 @@ Envía el token de acceso en la cabecera `Authorization: Bearer <access>`. El lo
 | GET | `/api/articulos/` | `estado`, `medio` (ID). Sin paginación |
 | GET, POST | `/api/medios/` | Solo staff |
 | PATCH | `/api/medios/<id>/` | Solo staff |
-| POST | `/api/pipeline/ejecutar/` | Solo staff. Ejecución síncrona, hasta 2 búsquedas y 10 artículos, sujeto a límites inferiores en `.env` |
+| POST | `/api/pipeline/ejecutar/` | Solo staff. Hasta 2 búsquedas y 10 artículos, sujeto a límites inferiores en `.env`. Acepta `{"periodo":"w"}` o `{"desde":"2026-01-01","hasta":"2026-03-31"}`, hasta 366 días y sin fechas futuras. Sin body usa el periodo predeterminado |
+| GET | `/api/busquedas/` | Solo staff. Últimas 100 llamadas Serper con consulta, medio, filtro, página y resultado |
 | GET | `/api/exportar/excel/` | Descarga del informe XLSX |
 
 El porcentaje OMS usa como denominador las notas analizadas con evaluación disponible. El Excel incluye Casos, Articulos, DEIS, Resumen e Instrucciones. Las hojas de datos usan tablas nativas de Excel. El resumen incluye gráficos para series con datos. Puedes insertar una tabla dinámica desde `TablaCasos` y actualizarla desde Excel al modificar el origen.

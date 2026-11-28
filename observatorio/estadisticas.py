@@ -33,7 +33,7 @@ def estadisticas(casos, oficiales, articulos, categorias):
     }
     por_medio = []
     for fila in articulos.filter(estado=Articulo.Estado.ANALIZADO).values(
-        "medio_id", "medio__nombre"
+        "medio_id", "medio__nombre", "medio__tipo"
     ).annotate(
         notas=Count("pk"),
         evaluadas=Count("cumple_pautas_oms"),
@@ -41,7 +41,7 @@ def estadisticas(casos, oficiales, articulos, categorias):
     ).order_by("medio__nombre", "medio_id"):
         evaluadas = fila["evaluadas"]
         por_medio.append({
-            "medio": fila["medio__nombre"], "medio_id": fila["medio_id"],
+            "medio": fila["medio__nombre"], "medio_id": fila["medio_id"], "tipo": fila["medio__tipo"],
             "notas": fila["notas"], "evaluadas": evaluadas, "cumplen": fila["cumplen"],
             "porcentaje_oms": round(100 * fila["cumplen"] / evaluadas, 2) if evaluadas else None,
         })

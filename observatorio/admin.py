@@ -1,7 +1,7 @@
 from django.contrib import admin
 
 from .models import (
-    AliasCategoria, Articulo, BusquedaSerper, Caso, ConsultaBusqueda,
+    AliasCategoria, Articulo, RegistroBusqueda, Caso, ConsultaBusqueda,
     DatoOficialDEIS, EjecucionPipeline, Medio,
 )
 
@@ -48,4 +48,4 @@ class ArticuloAdmin(admin.ModelAdmin):
         return False
 
 
-admin.site.register([Medio, ConsultaBusqueda, BusquedaSerper, EjecucionPipeline])
+admin.site.register([Medio, ConsultaBusqueda, RegistroBusqueda, EjecucionPipeline])

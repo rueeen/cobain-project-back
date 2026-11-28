@@ -1,9 +1,11 @@
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import requests
 from zipfile import ZipFile
 
 from django.contrib.auth import get_user_model
@@ -12,10 +14,12 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
+from .articulos import ErrorArticulo, reintentar_errores
+from .busqueda import buscar, construir_tbs
 from .deduplicacion import deduplicar
-from .fuentes import Descargador, huella, url_publicable
+from .fuentes import Descargador, descargar, huella, normalizar_url, url_publicable
 from .models import (
-    AliasCategoria, Articulo, BusquedaSerper, Caso, DatoOficialDEIS, Medio, tramo_etario,
+    AliasCategoria, Articulo, Caso, ConsultaBusqueda, DatoOficialDEIS, Medio, RegistroBusqueda, tramo_etario,
 )
 
 
@@ -126,6 +130,7 @@ class PipelineTest(TestCase):
     @patch("observatorio.busqueda.requests.Session.post")
     def test_pipeline_sin_red_y_sin_texto_persistido(self, post, extraer, anthropic):
         call_command("sembrar_consultas", stdout=StringIO())
+        ConsultaBusqueda.objects.exclude(medio__dominio="soychile.cl").update(activa=False)
         texto = "Texto del artículo para una prueba local."
         post.return_value.status_code = 200
         post.return_value.json.return_value = {"organic": [
@@ -145,10 +150,15 @@ class PipelineTest(TestCase):
                 }],
             }),
         ])
+        otro_medio = Medio.objects.get(dominio="estrellaarica.cl")
+        otro = Articulo.objects.create(medio=otro_medio, url="https://estrellaarica.cl/nota")
         call_command("pipeline_completo", limite=1, stdout=StringIO())
-        articulo = Articulo.objects.get()
+        otro.refresh_from_db()
+        articulo = Articulo.objects.get(medio__dominio="soychile.cl")
+        self.assertEqual(articulo.estado, Articulo.Estado.DUPLICADO)
+        self.assertEqual(articulo.duplicado_de, otro)
         self.assertEqual(articulo.titulo, "Nota sobre un caso")
-        self.assertEqual(articulo.estado, Articulo.Estado.ANALIZADO)
+        self.assertEqual(otro.estado, Articulo.Estado.ANALIZADO)
         self.assertEqual(articulo.hash_texto, huella(texto))
         self.assertEqual(articulo.url, "https://soychile.cl/arica/nota-1")
         caso = articulo.casos.get()
@@ -160,9 +170,12 @@ class PipelineTest(TestCase):
         self.assertEqual(respuesta.status_code, 200)
         self.assertEqual(respuesta.data[0]["alias_categoria"], "Categoría A")
         self.assertNotIn("grupo_cie10", respuesta.data[0])
-        self.assertEqual(BusquedaSerper.objects.count(), 1)
+        self.assertEqual(RegistroBusqueda.objects.count(), 1)
         self.assertNotIn(texto, vars(articulo).values())
-        extraer.assert_called_once()
+        self.assertEqual(extraer.call_count, 2)
+        self.assertEqual(caso.articulos.count(), 2)
+        self.assertEqual(respuesta.data[0]["n_fuentes"], 2)
+        cliente.messages.create.assert_called_once()
         self.assertEqual(cliente.messages.create.call_args.kwargs["tool_choice"]["type"], "tool")
 
     @patch.object(Descargador, "obtener")
@@ -170,7 +183,7 @@ class PipelineTest(TestCase):
         medio = Medio.objects.create(nombre="Medio", dominio="medio.cl")
         articulo = Articulo.objects.create(url="https://medio.cl/1", medio=medio)
         obtener.return_value = (200, b"User-agent: *\nDisallow: /")
-        with self.assertRaisesRegex(ValueError, "robots.txt"):
+        with self.assertRaisesRegex(ErrorArticulo, "^robots$"):
             Descargador().extraer(articulo)
         obtener.assert_called_once_with("https://medio.cl/robots.txt", "medio.cl")
 
@@ -185,9 +198,18 @@ class URLsTest(TestCase):
         )
         for url in urls:
             with self.subTest(url=url):
-                self.assertEqual(url_publicable(url + "?utm_source=serper#nota")[0], url)
+                self.assertEqual(url_publicable(url + "?utm_source=serper#nota")[0], url.replace("://www.", "://").rstrip("/"))
         url, _ = url_publicable("https://elmorrocotudo.cl/?p=345&utm_source=serper#nota")
-        self.assertEqual(url, "https://elmorrocotudo.cl/?p=345")
+        self.assertEqual(url, "https://elmorrocotudo.cl?p=345")
+
+    def test_normaliza_variantes_amp(self):
+        principal = "https://soychile.cl/arica/2026/11/20/912345/nota.html"
+        for variante in (
+            "http://www.soychile.cl/arica/2026/11/20/912345/nota.html/amp/",
+            principal + ".amp", principal + "?outputType=amp", principal,
+        ):
+            with self.subTest(variante=variante):
+                self.assertEqual(normalizar_url(variante), principal)
 
     def test_rechaza_rutas_no_editoriales(self):
         rutas = ("/", "/tag/suicidio", "/tags/arica", "/buscar", "/search", "/categoria/notas", "/autor/juan")
@@ -283,3 +305,141 @@ class PipelineManualTest(TestCase):
         self.assertEqual(len(seleccionados), 10)
         self.assertIn(previo.pk, seleccionados)
         self.assertEqual(Articulo.objects.filter(estado=Articulo.Estado.PENDIENTE).count(), 3)
+
+
+class BusquedaTest(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.medio = Medio.objects.create(nombre="Arica", dominio="medio.cl", ruta="/arica")
+        cls.consulta = ConsultaBusqueda.objects.create(texto="Consulta de prueba", medio=cls.medio)
+
+    def test_tbs(self):
+        for periodo in "dwmy":
+            self.assertEqual(construir_tbs(periodo), f"qdr:{periodo}")
+        desde, hasta = date(2026, 1, 2), date(2026, 3, 4)
+        self.assertEqual(construir_tbs(desde=desde, hasta=hasta), "cdr:1,cd_min:01/02/2026,cd_max:03/04/2026")
+        for datos in ({"desde": desde}, {"desde": hasta, "hasta": desde},
+                      {"periodo": "w", "desde": desde, "hasta": hasta}):
+            with self.subTest(datos=datos), self.assertRaises(ValueError):
+                construir_tbs(**datos)
+
+    @override_settings(SERPER_API_KEY="simulada")
+    @patch("observatorio.busqueda.requests.Session.post")
+    def test_pagina_siguiente_solo_con_resultados_nuevos(self, post):
+        enlaces = [
+            {"link": f"https://www.medio.cl/arica/nota-{i}"} for i in range(9)
+        ] + [{"link": "https://medio.cl/arica-otra/nota"}]
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"organic": enlaces}
+        salida = buscar(periodo="w", max_paginas=3)
+        self.assertEqual(salida["consultas_serper"], 2)
+        self.assertEqual(salida["articulos_nuevos"], 9)
+        self.assertEqual([c.kwargs["json"]["page"] for c in post.call_args_list], [1, 2])
+        self.assertEqual(post.call_args.kwargs["json"]["tbs"], "qdr:w")
+        self.assertEqual(buscar(periodo="w")["consultas_serper"], 1)
+
+    @override_settings(SERPER_API_KEY="simulada")
+    @patch("observatorio.busqueda.requests.Session.post")
+    def test_reanuda_rango_fijo_desde_la_pagina_pendiente(self, post):
+        desde, hasta = date(2026, 1, 1), date(2026, 3, 31)
+        tbs = construir_tbs(desde=desde, hasta=hasta)
+        RegistroBusqueda.objects.create(consulta=self.consulta, tbs=tbs, estado_http=200, resultados=10, nuevos=1)
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"organic": []}
+        salida = buscar(desde=desde, hasta=hasta, max_paginas=3)
+        self.assertEqual((salida["consultas_serper"], salida["consultas_omitidas"]), (1, 1))
+        self.assertEqual(post.call_args.kwargs["json"]["page"], 2)
+        post.reset_mock()
+        salida = buscar(desde=desde, hasta=hasta, max_paginas=3)
+        self.assertEqual((salida["consultas_serper"], salida["consultas_omitidas"]), (0, 2))
+        post.assert_not_called()
+
+    @patch("observatorio.busqueda.requests.Session.post")
+    def test_estimacion_historica_no_llama_serper(self, post):
+        RegistroBusqueda.objects.create(
+            consulta=self.consulta, estado_http=200,
+            tbs=construir_tbs(desde=date(2026, 1, 1), hasta=date(2026, 3, 31)),
+        )
+        salida = StringIO()
+        call_command("carga_historica", "--desde", "2026-01-01", "--hasta", "2026-06-30",
+                     "--tramo", "trimestral", "--max-paginas", "2", stdout=salida)
+        self.assertIn("2 rangos × 1 consultas × 2 páginas = 4", salida.getvalue())
+        self.assertIn("Registradas: 1", salida.getvalue())
+        post.assert_not_called()
+
+    def test_siembra_idempotente_reemplaza_consulta_antigua(self):
+        Medio.objects.get_or_create(dominio="soychile.cl", defaults={"nombre": "Nombre propio"})
+        antigua = ConsultaBusqueda.objects.create(texto="suicidio Arica site:soychile.cl")
+        for _ in range(2):
+            call_command("sembrar_consultas", stdout=StringIO())
+        antigua.refresh_from_db()
+        self.assertFalse(antigua.activa)
+        self.assertEqual(ConsultaBusqueda.objects.filter(activa=True, medio__dominio="soychile.cl").count(), 1)
+        nueva = ConsultaBusqueda.objects.get(activa=True, medio__dominio="soychile.cl")
+        self.assertIn('OR "se quitó la vida"', nueva.texto)
+        self.assertTrue(nueva.texto.endswith("site:soychile.cl/arica"))
+        self.assertEqual(nueva.medio.nombre, "Nombre propio")
+
+
+class ReintentosTest(TestCase):
+    @patch("observatorio.articulos.timezone.now")
+    @patch.object(Descargador, "extraer")
+    def test_reintenta_temporales_y_no_reintenta_permanentes(self, extraer, ahora):
+        ahora.return_value = datetime(2026, 1, 1, tzinfo=UTC)
+        medio = Medio.objects.create(nombre="Medio", dominio="medio.cl")
+        temporal = Articulo.objects.create(medio=medio, url="https://medio.cl/temporal")
+        permanente = Articulo.objects.create(medio=medio, url="https://medio.cl/permanente")
+        extraer.side_effect = [requests.Timeout(), ErrorArticulo("robots"), requests.Timeout(),
+                               requests.Timeout(), requests.Timeout()]
+        descargar(Descargador())
+        permanente.refresh_from_db()
+        self.assertIsNone(permanente.proximo_intento)
+        self.assertEqual(permanente.ultimo_error, "robots")
+        for intentos, horas in enumerate((1, 6, 24)):
+            temporal.refresh_from_db()
+            self.assertEqual(temporal.ultimo_error, "timeout")
+            self.assertEqual(temporal.proximo_intento - ahora.return_value, timedelta(hours=horas))
+            self.assertEqual(reintentar_errores(), 0)
+            ahora.return_value += timedelta(hours=horas)
+            self.assertEqual(reintentar_errores(), 1)
+            temporal.refresh_from_db()
+            self.assertEqual(temporal.intentos, intentos + 1)
+            descargar(Descargador())
+        temporal.refresh_from_db()
+        self.assertIsNone(temporal.proximo_intento)
+        self.assertEqual(temporal.estado, Articulo.Estado.ERROR)
+
+
+class PipelineFechasTest(TestCase):
+    def setUp(self):
+        self.api = APIClient()
+        self.api.force_authenticate(user=get_user_model().objects.create_user(username="staff", is_staff=True))
+
+    @patch("observatorio.api.ejecutar_pipeline")
+    def test_valida_body_y_respeta_limites(self, pipeline):
+        ruta = "/api/pipeline/ejecutar/"
+        for datos in (
+            {"periodo": "y", "desde": "2024-01-01", "hasta": "2024-06-01"},
+            {"desde": "2024-01-01"}, {"desde": "2024-01-02", "hasta": "2024-01-01"},
+            {"desde": "2024-01-01", "hasta": "2025-01-01"}, {"periodo": "x"},
+            {"desde": "2024-01-01", "hasta": "9999-01-01"},
+        ):
+            with self.subTest(datos=datos):
+                self.assertEqual(self.api.post(ruta, datos, format="json").status_code, 400)
+        pipeline.assert_not_called()
+        pipeline.return_value = {"consultas_omitidas": 1, "duplicados": 2}
+        self.assertEqual(self.api.post(ruta, {"periodo": "m"}, format="json").status_code, 200)
+        pipeline.assert_called_once_with(limite=2, limite_articulos=10, periodo="m")
+
+    def test_registro_de_busquedas_staff(self):
+        medio = Medio.objects.create(nombre="Arica", dominio="medio.cl")
+        consulta = ConsultaBusqueda.objects.create(texto="Consulta", medio=medio)
+        RegistroBusqueda.objects.create()
+        RegistroBusqueda.objects.create(consulta=consulta, tbs="qdr:w", estado_http=200)
+        respuesta = self.api.get("/api/busquedas/")
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.data[0]["medio"], "Arica")
+        self.assertEqual(respuesta.data[0]["consulta"], "Consulta")
+        self.assertIsNone(respuesta.data[1]["consulta"])
+        self.api.force_authenticate(user=get_user_model().objects.create_user(username="lectora"))
+        self.assertEqual(self.api.get("/api/busquedas/").status_code, 403)

@@ -1,57 +1,138 @@
+from datetime import date
+from urllib.parse import unquote, urlsplit
+
 import requests
 from django.conf import settings
 from django.core.management.base import CommandError
+from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from .fuentes import pertenece, url_publicable
-from .models import Articulo, BusquedaSerper, ConsultaBusqueda, Medio
+from .models import Articulo, ConsultaBusqueda, Medio, RegistroBusqueda
+
+PERIODOS = ("d", "w", "m", "y")
+RESULTADOS_POR_PAGINA = 10
 
 
-def buscar(limite=None):
+def construir_tbs(periodo=None, desde=None, hasta=None):
+    if desde is not None or hasta is not None:
+        if periodo or not isinstance(desde, date) or not isinstance(hasta, date):
+            raise ValueError("Indica un periodo o las dos fechas del rango.")
+        if desde > hasta:
+            raise ValueError("Desde debe ser anterior o igual a hasta.")
+        return f"cdr:1,cd_min:{desde:%m/%d/%Y},cd_max:{hasta:%m/%d/%Y}"
+    if periodo is not None:
+        if periodo not in PERIODOS:
+            raise ValueError("Periodo inválido. Usa d, w, m o y.")
+        return f"qdr:{periodo}"
+    return ""
+
+
+def argumentos_fecha(parser):
+    parser.add_argument("--periodo", choices=PERIODOS)
+    parser.add_argument("--desde", type=date.fromisoformat, metavar="AAAA-MM-DD")
+    parser.add_argument("--hasta", type=date.fromisoformat, metavar="AAAA-MM-DD")
+
+
+def consultas_activas():
+    return ConsultaBusqueda.objects.filter(activa=True).filter(
+        Q(medio__isnull=True) | Q(medio__activo=True)
+    ).select_related("medio").order_by("ultima_ejecucion", "pk")
+
+
+def acepta(medio, host, ruta):
+    prefijo = unquote(medio.ruta).rstrip("/").lower()
+    return pertenece(host, medio.dominio) and (
+        not prefijo or ruta == prefijo or ruta.startswith(prefijo + "/")
+    )
+
+
+def guardar_resultados(resultados, medios, resumen):
+    nuevos = 0
+    for resultado in resultados:
+        if not isinstance(resultado, dict) or not isinstance(resultado.get("link"), str):
+            continue
+        try:
+            url, host = url_publicable(resultado["link"])
+        except ValueError:
+            resumen["urls_omitidas"] += 1
+            continue
+        ruta = unquote(urlsplit(url).path).lower()
+        medio = next((medio for medio in medios if acepta(medio, host, ruta)), None)
+        if medio:
+            _, creado = Articulo.objects.get_or_create(
+                url=url, defaults={"medio": medio, "titulo": "Nota de prensa"}
+            )
+            nuevos += creado
+    return nuevos
+
+
+def pedir_pagina(sesion, consulta, tbs, pagina, medios, resumen):
+    if not settings.SERPER_API_KEY:
+        raise CommandError("Configura SERPER_API_KEY.")
+    registro = RegistroBusqueda.objects.create(consulta=consulta, tbs=tbs, pagina=pagina)
+    consulta.ultima_ejecucion = timezone.now()
+    consulta.save(update_fields=["ultima_ejecucion"])
+    resumen["consultas_serper"] += 1
+    parametros = {"q": consulta.texto, "gl": "cl", "hl": "es", "num": RESULTADOS_POR_PAGINA,
+                  "page": pagina}
+    if tbs:
+        parametros["tbs"] = tbs
+    try:
+        respuesta = sesion.post(
+            "https://google.serper.dev/search", timeout=15, allow_redirects=False,
+            headers={"X-API-KEY": settings.SERPER_API_KEY}, json=parametros,
+        )
+        if respuesta.status_code != 200:
+            registro.estado_http = respuesta.status_code
+            registro.save(update_fields=["estado_http"])
+            resumen["errores_serper"] += 1
+            return None
+        resultados = respuesta.json().get("organic", [])
+        if not isinstance(resultados, list):
+            raise ValueError("Resultados inválidos.")
+    except (requests.RequestException, ValueError, AttributeError):
+        resumen["errores_serper"] += 1
+        return None
+    with transaction.atomic():
+        registro.resultados = len(resultados)
+        registro.nuevos = guardar_resultados(resultados, medios, resumen)
+        registro.estado_http = 200
+        registro.save(update_fields=["resultados", "nuevos", "estado_http"])
+    resumen["articulos_nuevos"] += registro.nuevos
+    return registro
+
+
+def buscar(limite=None, periodo=None, desde=None, hasta=None, pagina=1, *, max_paginas=1, todas=False):
+    try:
+        tbs = construir_tbs(periodo, desde, hasta)
+        if pagina < 1 or max_paginas < 1:
+            raise ValueError("La página y el máximo de páginas deben ser positivos.")
+    except ValueError as error:
+        raise CommandError(str(error)) from error
     maximo = max(0, settings.MAX_BUSQUEDAS_POR_EJECUCION)
     if limite is not None:
         maximo = max(0, min(maximo, limite))
-    resumen = {"consultas_serper": 0, "articulos_nuevos": 0, "errores_serper": 0,
-               "urls_omitidas": 0}
-    consultas = list(ConsultaBusqueda.objects.filter(activa=True).order_by(
-        "ultima_ejecucion", "pk"
-    )[:maximo])
-    if consultas and not settings.SERPER_API_KEY:
-        raise CommandError("Configura SERPER_API_KEY.")
+    resumen = {"consultas_serper": 0, "consultas_omitidas": 0, "articulos_nuevos": 0,
+               "errores_serper": 0, "urls_omitidas": 0}
     medios = sorted(Medio.objects.filter(activo=True), key=lambda medio: -len(medio.dominio))
     with requests.Session() as sesion:
-        for consulta in consultas:
-            BusquedaSerper.objects.create()
-            consulta.ultima_ejecucion = timezone.now()
-            consulta.save(update_fields=["ultima_ejecucion"])
-            resumen["consultas_serper"] += 1
-            try:
-                respuesta = sesion.post(
-                    "https://google.serper.dev/search", timeout=15, allow_redirects=False,
-                    headers={"X-API-KEY": settings.SERPER_API_KEY},
-                    json={"q": consulta.texto, "gl": "cl", "hl": "es", "num": 10},
-                )
-                if respuesta.status_code != 200:
-                    resumen["errores_serper"] += 1
-                    continue
-                resultados = respuesta.json().get("organic", [])
-                if not isinstance(resultados, list):
-                    raise ValueError("Resultados inválidos.")
-            except (requests.RequestException, ValueError, AttributeError):
-                resumen["errores_serper"] += 1
-                continue
-            for resultado in resultados:
-                if not isinstance(resultado, dict) or not isinstance(resultado.get("link"), str):
-                    continue
-                try:
-                    url, host = url_publicable(resultado["link"])
-                except ValueError:
-                    resumen["urls_omitidas"] += 1
-                    continue
-                medio = next((medio for medio in medios if pertenece(host, medio.dominio)), None)
-                if medio:
-                    _, creado = Articulo.objects.get_or_create(
-                        url=url, defaults={"medio": medio, "titulo": "Nota de prensa"}
-                    )
-                    resumen["articulos_nuevos"] += creado
+        for consulta in list(consultas_activas()):
+            fuentes = [consulta.medio] if consulta.medio else medios
+            for numero in range(pagina, pagina + max_paginas):
+                previo = None
+                if tbs.startswith("cdr:"):
+                    previo = RegistroBusqueda.objects.filter(
+                        consulta=consulta, tbs=tbs, pagina=numero, estado_http=200,
+                    ).order_by("-pk").first()
+                if previo:
+                    resumen["consultas_omitidas"] += 1
+                    registro = previo
+                else:
+                    if not todas and resumen["consultas_serper"] >= maximo:
+                        return resumen
+                    registro = pedir_pagina(sesion, consulta, tbs, numero, fuentes, resumen)
+                if not registro or registro.resultados != RESULTADOS_POR_PAGINA or not registro.nuevos:
+                    break
     return resumen

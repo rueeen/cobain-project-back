@@ -25,18 +25,27 @@ def tramo_etario(edad):
 
 
 class Medio(models.Model):
+    class Tipo(models.TextChoices):
+        LOCAL = "local"
+        NACIONAL = "nacional"
+
     nombre = models.CharField(max_length=120)
     dominio = models.CharField(max_length=253, unique=True, validators=[
         RegexValidator(r"\A(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}\Z")
     ])
     activo = models.BooleanField(default=True)
+    tipo = models.CharField(max_length=8, choices=Tipo.choices, default=Tipo.LOCAL)
+    ruta = models.CharField(max_length=100, blank=True, validators=[
+        RegexValidator(r"\A/(?!/)[^?#\s]*\Z", "Introduce una ruta que empiece por /, sin query ni fragmento.")
+    ])
 
     def __str__(self):
         return self.nombre
 
 
 class ConsultaBusqueda(models.Model):
-    texto = models.CharField(max_length=350, unique=True)
+    texto = models.CharField(max_length=500, unique=True)
+    medio = models.ForeignKey(Medio, null=True, blank=True, on_delete=models.SET_NULL)
     activa = models.BooleanField(default=True)
     ultima_ejecucion = models.DateTimeField(null=True, blank=True)
 
@@ -51,12 +60,19 @@ class Articulo(models.Model):
         ANALIZADO = "analizado"
         DESCARTADO = "descartado"
         ERROR = "error"
+        DUPLICADO = "duplicado"
 
     url = models.URLField(max_length=700, unique=True)
     medio = models.ForeignKey(Medio, on_delete=models.PROTECT)
     titulo = models.CharField(max_length=150, blank=True)
     fecha_publicacion = models.DateField(null=True, blank=True)
-    hash_texto = models.CharField(max_length=64, blank=True)
+    hash_texto = models.CharField(max_length=64, blank=True, db_index=True)
+    duplicado_de = models.ForeignKey(
+        "self", null=True, blank=True, related_name="duplicados", on_delete=models.SET_NULL,
+    )
+    intentos = models.PositiveSmallIntegerField(default=0)
+    ultimo_error = models.CharField(max_length=40, blank=True)
+    proximo_intento = models.DateTimeField(null=True, blank=True)
     estado = models.CharField(max_length=12, choices=Estado.choices, default=Estado.PENDIENTE)
     es_relevante = models.BooleanField(default=False)
     tipo_nota = models.CharField(max_length=20, choices=opciones(TIPOS), default="otro")
@@ -148,8 +164,17 @@ class DatoOficialDEIS(models.Model):
         )]
 
 
-class BusquedaSerper(models.Model):
+class RegistroBusqueda(models.Model):
+    consulta = models.ForeignKey(ConsultaBusqueda, null=True, on_delete=models.SET_NULL)
+    tbs = models.CharField(max_length=60, blank=True)
+    pagina = models.PositiveIntegerField(default=1)
     fecha = models.DateTimeField(auto_now_add=True, db_index=True)
+    resultados = models.PositiveIntegerField(default=0)
+    nuevos = models.PositiveIntegerField(default=0)
+    estado_http = models.PositiveSmallIntegerField(null=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["consulta", "tbs", "pagina", "estado_http"])]
 
 
 class EjecucionPipeline(models.Model):
