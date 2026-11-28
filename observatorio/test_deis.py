@@ -153,3 +153,56 @@ class ActualizacionDEISTest(TestCase):
         self.assertEqual(resumen["causa_x_no_reconocida"], 6)
         self.assertEqual(resumen["ejemplos_causa_x_no_reconocida"], ["X90", "X91", "X92", "X93", "X94"])
         self.assertEqual(ActualizacionDEIS.objects.get().causa_x_no_reconocida, 6)
+
+    @patch("observatorio.actualizacion_deis.buscar_url", return_value=(URL, date(2026, 11, 24)))
+    @patch("observatorio.actualizacion_deis.requests.Session.get")
+    def test_diag2_prevalece_y_publica_diagnostico_anual_en_api(self, get, buscar):
+        csv = (
+            "AÑO;COD_COMUNA;SEXO_NOMBRE;EDAD_CANT;EDAD_TIPO;CODIGO_CATEGORIA_DIAG1;"
+            "DIAG2;CODIGO_CATEGORIA_DIAG2;CODIGO_SUBCATEGORIA_DIAG2\n"
+            "2024;15101;Hombre;30;1;T71;W19;X70;X70.0\n"
+            "2024; 15101 ;Hombre;30;1;X68;;;\n"
+            "2024;015101;Hombre;30;1;S06;X70;W19;W19.0\n"
+            "2024;13101;Hombre;30;1;T71;X70;X70;X70.0\n"
+            "2025;15101;Hombre;30;1;X68;X70;X70;X70.0\n"
+            "2025;15101;Hombre;30;1;X68;W19;W19;W19.0\n"
+            "2025;15101;Hombre;30;1;X68;S06;S06;S06.0\n"
+            "2026;4102;Hombre;30;1;T71;X70;X70;X70.0\n"
+        )
+        get.return_value = respuesta(200, preparar_zip(csv))
+        api = APIClient()
+        api.force_authenticate(user=get_user_model().objects.create_user(username="diag2", is_staff=True))
+        resultado = api.post("/api/deis/actualizar/")
+        self.assertEqual(resultado.status_code, 200, resultado.data)
+        self.assertEqual(resultado.data["defunciones_incluidas"], 4)
+        diagnostico = resultado.data["diagnostico_por_anio"]
+        self.assertEqual(diagnostico["2024"], {
+            "filas_arica": 3, "arica_x60_x84_diag1": 1, "arica_x60_x84_diag2": 1,
+            "arica_causas_externas_diag2": {"X70": 1, "W19": 1},
+        })
+        self.assertEqual(diagnostico["2025"]["filas_arica"], 3)
+        self.assertEqual(diagnostico["2025"]["arica_x60_x84_diag1"], 3)
+        self.assertEqual(diagnostico["2026"]["filas_arica"], 0)
+        self.assertIn("No se encontraron filas de la comuna 15101 en 2026; revisa la columna de comuna.",
+                      resultado.data["mensaje"])
+        self.assertEqual(ActualizacionDEIS.objects.get().diagnostico_por_anio, diagnostico)
+        self.assertEqual(list(DatoOficialDEIS.objects.order_by("anio", "grupo_cie10").values_list(
+            "anio", "grupo_cie10", "cantidad",
+        )), [(2024, "X68", 1), (2024, "X70", 1), (2025, "X68", 1), (2025, "X70", 1)])
+        buscar.assert_called_once()
+
+    def test_solo_columnas_muestra_tres_filas_de_arica_con_diag2_y_solo_campos_pedidos(self):
+        csv = (
+            "FECHA_DEF;COD_COMUNA;SEXO;EDAD;TIPO_EDAD;DIAG1;CODIGO_SUBCATEGORIA_DIAG2;NOMBRE\n"
+            "01/01/2025;13101;Hombre;30;1;T71;X70.0;Privado\n"
+            "02/01/2025;15101;Hombre;30;1;T71;S06;Privado\n"
+            "03/01/2025;15101;Hombre;30;1;T71;X70.0;Privado\n"
+            "04/01/2025;15101;Hombre;30;1;S06;W19;Privado\n"
+            "05/01/2025;15101;Hombre;30;1;S06;V01;Privado\n"
+            "06/01/2025;15101;Hombre;30;1;S06;Y01;Privado\n"
+        )
+        datos = leer_deis(BytesIO(preparar_zip(csv)), "datos.zip", solo_columnas=True)
+        filas = datos["filas_arica_diag2"]
+        self.assertEqual([fila["diag2"] for fila in filas], ["X70", "W19", "V01"])
+        self.assertEqual(filas[0], {"anio": 2025, "sexo": "Hombre", "edad": "30",
+                                    "unidad_edad": "1", "diag1": "T71", "diag2": "X70"})

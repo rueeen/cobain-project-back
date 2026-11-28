@@ -226,6 +226,7 @@ class ActualizacionDEIS(models.Model):
     filas_leidas = models.PositiveIntegerField(default=0)
     defunciones_incluidas = models.PositiveIntegerField(default=0)
     causa_x_no_reconocida = models.PositiveIntegerField(default=0)
+    diagnostico_por_anio = models.JSONField(default=dict, blank=True)
     anios = models.JSONField(default=list)
     columnas_detectadas = models.JSONField(default=list)
     mensaje = models.TextField(blank=True)

@@ -1,3 +1,4 @@
+import json
 from argparse import BooleanOptionalAction
 
 from django.core.management.base import BaseCommand, CommandError
@@ -28,3 +29,6 @@ class Command(BaseCommand):
         self.stdout.write(f"Causas X no reconocidas: {resumen['causa_x_no_reconocida']}.")
         if resumen["causa_x_no_reconocida"]:
             self.stdout.write("Ejemplos: " + ", ".join(resumen["ejemplos_causa_x_no_reconocida"]))
+        self.stdout.write(json.dumps(resumen["diagnostico_por_anio"], ensure_ascii=False))
+        if resumen["mensaje"]:
+            self.stdout.write(resumen["mensaje"])
