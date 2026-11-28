@@ -10,16 +10,21 @@ from .models import Articulo, EjecucionPipeline
 
 
 def ejecutar_pipeline(limite=None, limite_articulos=None, *, periodo=None, desde=None, hasta=None,
-                      max_paginas=1, todas=False):
-    if periodo is None and desde is None and hasta is None:
-        periodo = settings.BUSQUEDA_PERIODO_DEFECTO
+                      max_paginas=1, todas=False, consulta_ids=None):
+    rotacion = periodo is None and desde is None and hasta is None
     ejecucion = EjecucionPipeline.objects.create()
     resumen = {}
     descargador = Descargador()
     textos = {}
     try:
         resumen["reintentos"] = reintentar_errores()
-        resumen.update(buscar(limite, periodo, desde, hasta, max_paginas=max_paginas, todas=todas))
+        resumen.update(buscar(
+            limite, periodo, desde, hasta, max_paginas=max_paginas, todas=todas,
+            rotacion=rotacion, consulta_ids=consulta_ids,
+        ))
+        if resumen.get("estado") == "sin_consultas":
+            ejecucion.estado = "sin_consultas"
+            return {"id": ejecucion.pk, "duplicados": 0, **resumen}
         maximo = max(0, settings.MAX_ARTICULOS_POR_EJECUCION)
         if limite_articulos is not None:
             maximo = max(0, min(maximo, limite_articulos))

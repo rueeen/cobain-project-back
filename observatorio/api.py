@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from tempfile import TemporaryFile
 
+from django.conf import settings
 from django.core.management.base import CommandError
 from django.db.models import Count
 from django.http import FileResponse
@@ -166,19 +167,22 @@ class Pipeline(APIView):
     def post(self, request):
         filtro = FiltroPipeline(data=request.data)
         filtro.is_valid(raise_exception=True)
+        opciones = filtro.validated_data or {"periodo": settings.BUSQUEDA_PERIODO_DEFECTO}
         try:
-            return Response(ejecutar_pipeline(limite=2, limite_articulos=10, **filtro.validated_data))
+            return Response(ejecutar_pipeline(limite=2, limite_articulos=10, **opciones))
         except CommandError as error:
             return Response({"detail": str(error)}, status=503)
 
 
 class BusquedaSerializer(serializers.ModelSerializer):
     consulta = serializers.CharField(source="consulta.texto", default=None)
+    termino = serializers.CharField(source="consulta.termino", default=None)
     medio = serializers.CharField(source="consulta.medio.nombre", default=None)
 
     class Meta:
         model = RegistroBusqueda
-        fields = ("fecha", "consulta", "medio", "tbs", "pagina", "resultados", "nuevos", "estado_http")
+        fields = ("fecha", "consulta", "termino", "medio", "tbs", "pagina", "resultados",
+                  "nuevos", "estado_http", "resueltas", "no_resueltas", "fuera_de_medio")
 
 
 class Busquedas(generics.ListAPIView):
