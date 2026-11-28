@@ -141,7 +141,7 @@ class Pipeline(APIView):
 
     def post(self, request):
         try:
-            return Response(ejecutar_pipeline(limite=5))
+            return Response(ejecutar_pipeline(limite=2, limite_articulos=10))
         except CommandError as error:
             return Response({"detail": str(error)}, status=503)
 

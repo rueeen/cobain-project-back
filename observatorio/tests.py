@@ -10,9 +10,10 @@ from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
+from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
 from .deduplicacion import deduplicar
-from .fuentes import Descargador, huella
+from .fuentes import Descargador, huella, url_publicable
 from .models import (
     AliasCategoria, Articulo, BusquedaSerper, Caso, DatoOficialDEIS, Medio, tramo_etario,
 )
@@ -129,7 +130,7 @@ class PipelineTest(TestCase):
         post.return_value.status_code = 200
         post.return_value.json.return_value = {"organic": [
             {"link": "https://soychile.cl/arica/nota-1?utm_source=prueba", "title": "Título privado"},
-            {"link": "https://soychile.cl/arica/perfil-personal-1"},
+            {"link": "https://soychile.cl/tag/suicidio"},
             {"link": "https://soychile.cl.otro.cl/nota-2"},
         ]}
         extraer.return_value = (texto, date(2026, 1, 2))
@@ -140,7 +141,7 @@ class PipelineTest(TestCase):
                 "cumple_pautas_oms": None, "incluye_linea_ayuda": False,
                 "casos": [{
                     "fecha_evento": "2026-01-01", "edad": 24, "sexo": "M", "sector": "Arica urbano",
-                    "grupo_cie10": None, "confianza": 0.8,
+                    "grupo_cie10": "X69", "confianza": 0.8,
                 }],
             }),
         ])
@@ -150,7 +151,15 @@ class PipelineTest(TestCase):
         self.assertEqual(articulo.estado, Articulo.Estado.ANALIZADO)
         self.assertEqual(articulo.hash_texto, huella(texto))
         self.assertEqual(articulo.url, "https://soychile.cl/arica/nota-1")
-        self.assertEqual(articulo.casos.get().edad, 24)
+        caso = articulo.casos.get()
+        self.assertEqual(caso.edad, 24)
+        self.assertEqual(caso.grupo_cie10, "X69")
+        api = APIClient()
+        api.force_authenticate(user=get_user_model().objects.create_user(username="observadora"))
+        respuesta = api.get("/api/casos/")
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.data[0]["alias_categoria"], "Categoría A")
+        self.assertNotIn("grupo_cie10", respuesta.data[0])
         self.assertEqual(BusquedaSerper.objects.count(), 1)
         self.assertNotIn(texto, vars(articulo).values())
         extraer.assert_called_once()
@@ -164,3 +173,113 @@ class PipelineTest(TestCase):
         with self.assertRaisesRegex(ValueError, "robots.txt"):
             Descargador().extraer(articulo)
         obtener.assert_called_once_with("https://medio.cl/robots.txt", "medio.cl")
+
+
+class URLsTest(TestCase):
+    def test_admite_urls_editoriales(self):
+        urls = (
+            "https://www.soychile.cl/arica/policial/2026/11/20/912345/joven-muere-en-arica.html",
+            "https://www.estrellaarica.cl/impresa/2026/11/20/full/cuerpo-principal/5/",
+            "https://www.biobiochile.cl/noticias/nacional/region-de-arica-y-parinacota/2026/11/20/titulo-de-nota.shtml",
+            "https://elmorrocotudo.cl/noticia/sociedad/titulo-de-la-nota",
+        )
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertEqual(url_publicable(url + "?utm_source=serper#nota")[0], url)
+        url, _ = url_publicable("https://elmorrocotudo.cl/?p=345&utm_source=serper#nota")
+        self.assertEqual(url, "https://elmorrocotudo.cl/?p=345")
+
+    def test_rechaza_rutas_no_editoriales(self):
+        rutas = ("/", "/tag/suicidio", "/tags/arica", "/buscar", "/search", "/categoria/notas", "/autor/juan")
+        for ruta in rutas:
+            with self.subTest(ruta=ruta), self.assertRaises(ValueError):
+                url_publicable(f"https://elmorrocotudo.cl{ruta}")
+
+
+class DuplicadosTest(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.articulos = []
+        for indice in range(2):
+            medio = Medio.objects.create(nombre=f"Medio {indice}", dominio=f"medio{indice}.cl")
+            cls.articulos.append(Articulo.objects.create(url=f"https://{medio.dominio}/nota", medio=medio))
+
+    def crear_caso(self, fuente, **datos):
+        caso = Caso.objects.create(
+            fecha_evento=date(2026, 1, 7), sexo="M",
+            **{"confianza": 0.7, **datos},
+        )
+        caso.articulos.add(self.articulos[fuente])
+        return caso
+
+    def test_completa_datos_del_caso_mas_confiable(self):
+        mejor = self.crear_caso(0, confianza=0.9)
+        self.crear_caso(1, edad=24, sector="Arica urbano", grupo_cie10="X69")
+        self.assertEqual(deduplicar()["casos_fusionados"], 1)
+        mejor.refresh_from_db()
+        self.assertEqual((mejor.edad, mejor.tramo_etario), (24, "20-24"))
+        self.assertEqual((mejor.sector, mejor.grupo_cie10), ("Arica urbano", "X69"))
+        self.assertEqual(mejor.articulos.count(), 2)
+
+    def test_edades_incompatibles(self):
+        self.crear_caso(0, edad=20)
+        self.crear_caso(1, edad=22)
+        self.assertEqual(deduplicar()["casos_fusionados"], 0)
+
+    def test_sectores_incompatibles(self):
+        self.crear_caso(0, sector="Arica urbano")
+        self.crear_caso(1, sector="Valle de Azapa")
+        self.assertEqual(deduplicar()["casos_fusionados"], 0)
+
+    def test_codigos_incompatibles(self):
+        self.crear_caso(0, grupo_cie10="X69")
+        self.crear_caso(1, grupo_cie10="X70")
+        self.assertEqual(deduplicar()["casos_fusionados"], 0)
+
+
+class PipelineManualTest(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.staff = get_user_model().objects.create_user(
+            username="equipo", password="clave-prueba-segura", is_staff=True,
+        )
+
+    def test_token_para_staff(self):
+        respuesta = self.client.post("/api/token/", {
+            "username": "equipo", "password": "clave-prueba-segura",
+        })
+        self.assertEqual(respuesta.status_code, 200)
+        access = AccessToken(respuesta.json()["access"])
+        refresh = RefreshToken(respuesta.json()["refresh"])
+        self.assertIs(access["is_staff"], True)
+        self.assertEqual(access["username"], "equipo")
+        self.assertEqual(access["exp"] - access["iat"], 1800)
+        self.assertEqual(refresh["exp"] - refresh["iat"], 86400)
+
+    @override_settings(MAX_ARTICULOS_POR_EJECUCION=30, SERPER_API_KEY="simulada")
+    @patch("observatorio.pipeline.analizar")
+    @patch("observatorio.fuentes.Descargador.extraer", return_value=("Nota", None))
+    @patch("observatorio.busqueda.requests.Session.post")
+    def test_limita_busquedas_y_comparte_cupo_con_descargas_previas(self, post, extraer, analizar):
+        call_command("sembrar_consultas", stdout=StringIO())
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"organic": [
+            {"link": f"https://soychile.cl/arica/nota-{i}"} for i in range(12)
+        ]}
+        medio = Medio.objects.get(dominio="soychile.cl")
+        previo = Articulo.objects.create(
+            medio=medio, url="https://soychile.cl/arica/otra-nota", estado=Articulo.Estado.DESCARGADO,
+        )
+        analizar.return_value = {}
+        api = APIClient()
+        api.force_authenticate(user=self.staff)
+        respuesta = api.post("/api/pipeline/ejecutar/")
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.data["consultas_serper"], 2)
+        self.assertEqual(respuesta.data["descargados"], 9)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(extraer.call_count, 9)
+        seleccionados = analizar.call_args.kwargs["ids"]
+        self.assertEqual(len(seleccionados), 10)
+        self.assertIn(previo.pk, seleccionados)
+        self.assertEqual(Articulo.objects.filter(estado=Articulo.Estado.PENDIENTE).count(), 3)
