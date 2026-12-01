@@ -3,8 +3,10 @@ import re
 from datetime import date
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urlencode, urljoin, urlsplit
 from xml.etree import ElementTree
+
+import requests
 
 from .articulos import ErrorArticulo
 from .fuentes import error_http, pertenece, url_publicable, url_y_dominio
@@ -32,8 +34,8 @@ class EnlacesHTML(HTMLParser):
                 self.enlaces.append((valor, None))
 
 
-def leer_html(descargador, fuente, pagina):
-    url = fuente.url_listado
+def leer_html(descargador, fuente, pagina, url=None):
+    url = url or fuente.url_listado
     if pagina > 1:
         if not fuente.patron_paginacion:
             return [], url
@@ -75,8 +77,11 @@ def leer_wordpress(descargador, fuente, pagina, desde, hasta):
         parametros["after"] = f"{desde.isoformat()}T00:00:00"
         parametros["before"] = f"{hasta.isoformat()}T23:59:59"
     url = urljoin(fuente.url_listado, "/wp-json/wp/v2/posts") + "?" + urlencode(parametros)
-    estado, contenido, origen = descargador.leer(url, fuente.medio)
-    if estado in {401, 404}:
+    try:
+        estado, contenido, origen = descargador.leer(url, fuente.medio)
+    except requests.RequestException:
+        return leer_html(descargador, fuente, pagina)
+    if estado in {401, 403, 404, 405, 410} or 500 <= estado <= 599:
         return leer_html(descargador, fuente, pagina)
     if estado == 400 and pagina > 1:
         return [], origen
@@ -105,21 +110,29 @@ def leer_pagina(descargador, fuente, pagina=1, *, desde=None, hasta=None):
         enlaces, origen = leer_wordpress(descargador, fuente, pagina, desde, hasta)
     elif fuente.tipo == FuenteListado.Tipo.RSS:
         enlaces, origen = leer_rss(descargador, fuente, pagina)
+    elif fuente.tipo == FuenteListado.Tipo.ID_SECUENCIAL:
+        partes = urlsplit(fuente.url_listado)
+        portada = partes._replace(path="/", query="", fragment="").geturl()
+        enlaces, origen = leer_html(descargador, fuente, 1, url=portada)
     else:
         enlaces, origen = leer_html(descargador, fuente, pagina)
 
     patron = re.compile(fuente.patron_articulo)
+    excluir = re.compile(fuente.patron_excluir) if fuente.patron_excluir else None
+    conservar = fuente.parametros_url()
     notas = {}
     for enlace, fecha in enlaces:
         try:
             absoluta = urljoin(origen, enlace)
-            url, host = url_publicable(absoluta)
+            url, host = url_publicable(absoluta, conservar)
         except ValueError:
             continue
         if not pertenece(host, fuente.medio.dominio):
             continue
         # Admite patrones editoriales escritos con o sin www.
         variante = url.replace("https://", "https://www.", 1)
+        if excluir and (excluir.search(url) or excluir.search(variante)):
+            continue
         if patron.search(url) or patron.search(variante):
             notas[url] = fecha or extraer_fecha_de_url(url) or notas.get(url)
     return list(notas.items()), len(enlaces)

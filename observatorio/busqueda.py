@@ -8,7 +8,7 @@ from django.db import transaction
 from django.db.models import Max, Q
 from django.utils import timezone
 
-from .fuentes import pertenece, url_publicable
+from .fuentes import pertenece, url_publicable, url_y_dominio
 from .models import Articulo, ConsultaBusqueda, Medio, RegistroBusqueda
 from .redirecciones import HOSTS_GOOGLE, ResolverGoogle, es_redireccion_google
 
@@ -74,11 +74,13 @@ def preparar_enlaces(resultados, medios, resolver):
                 if not enlace:
                     contadores["urls_no_resueltas"] += 1
                     continue
-            url, host = url_publicable(enlace)
+            _, host = url_y_dominio(enlace)
+            medio = medio_del_enlace(enlace, host.removeprefix("www."))
+            conservar = medio.parametros_url() if medio else ("p",)
+            url, _ = url_publicable(enlace, conservar)
         except ValueError:
             contadores["urls_invalidas"] += 1
             continue
-        medio = medio_del_enlace(url, host)
         if not medio:
             contadores["urls_fuera_de_medio"] += 1
             continue

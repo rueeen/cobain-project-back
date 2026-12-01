@@ -46,7 +46,7 @@ python manage.py deduplicar_casos
 python manage.py exportar_excel
 ```
 
-- Los títulos son etiquetas genéricas. Se conserva la ruta publicada por el medio, cuyo slug puede incluir información personal. Las URLs se normalizan a HTTPS, sin `www.`, barra final ni variantes AMP. Se eliminan fragmentos y parámetros, salvo el identificador numérico `p` de WordPress. Se omiten las portadas, búsquedas y páginas de etiquetas, categorías o autores.
+- Los títulos son etiquetas genéricas. Se conserva la ruta publicada por el medio, cuyo slug puede incluir información personal. Las URLs se normalizan a HTTPS, sin `www.`, barra final ni variantes AMP. Se eliminan los fragmentos y solo se conservan los parámetros configurados con valores numéricos. Por defecto se conserva `p`; Chasquis conserva `id`. Se omiten las portadas, búsquedas y páginas de etiquetas, categorías o autores.
 - La descarga respeta `robots.txt` y conserva metadatos y la huella SHA-256. Si el mismo texto ya fue analizado o descartado, enlaza el artículo al original y agrega la fuente a sus casos sin volver a enviarlo a Claude. El pipeline mantiene el texto en memoria y lo envía a Anthropic para extraer los campos autorizados. El proveedor recibe el texto fuente, que podría contener datos personales. Evalúa el tratamiento y la retención del proveedor antes de usar fuentes reales.
 - Si se ejecutan descarga y análisis por separado, el análisis vuelve a descargar el texto y comprueba la huella. Si cambió, el artículo pasa a `error` y vuelve a la cola cuando vence su plazo de reintento. Claude clasifica el método en un código CIE-10 cuando la nota lo menciona y devuelve solo ese código. API y Excel exportan únicamente el alias. Solo los superusuarios gestionan los rangos en el admin.
 - La deduplicación compara casos de medios distintos con fecha cercana y el mismo sexo conocido. Edad, sector y categoría deben ser compatibles cuando ambos casos tienen el dato. Conserva el caso de mayor confianza y completa sus campos vacíos. La API y el Excel incluyen filas individuales con características demográficas, por lo que su acceso requiere usuarios autorizados y los informes deben manejarse como información de acceso restringido.
@@ -60,12 +60,18 @@ python manage.py exportar_excel
 | SoyChile | HTML | [Arica](https://www.soychile.cl/arica/) | Primera página, con patrón que excluye otras regiones |
 | Radio Puerta Norte | WordPress | [Portada](https://radiopuertanorte.cl) | API de entradas, con alternativa HTML `/page/{n}/` |
 | El Mostrador | HTML | [Aquí Arica](https://www.elmostrador.cl/categoria/aqui-arica/) | Primera página |
+| Arica al Día | WordPress | [Portada](https://www.aricaldia.cl) | API o HTML `/page/{n}/` |
+| Arica365 | WordPress | [Portada](https://www.arica365.cl) | API o primera página HTML |
+| Arica Hoy | WordPress | [Portada](https://www.aricahoy.cl) | API o HTML `/page/{n}/` |
+| Chasquis | HTML | [Portada](https://www.chasquis.cl/) | Primera página, conserva `id` |
+| Frontera Norte | WordPress | [Portada](https://www.fronteranorte.cl) | Solo modo diario |
+| Frontera Norte | HTML | [Policial](https://www.fronteranorte.cl/category/policial/) | Una página en modo diario y hasta 100 en histórico |
 
-La Estrella de Arica queda desactivada porque su `robots.txt` prohíbe la descarga automatizada. El Morrocotudo sigue activo para Serper y queda sin listado directo. G5, La Tercera, T13, Cooperativa y Radio U. de Chile también quedan sin listado. El proxy del entorno devolvió 403 al comprobar la segunda página de El Mostrador, así que el listado inicial se limita a la primera. La paginación se puede configurar tras comprobarla desde el servidor de despliegue.
+La Estrella de Arica queda desactivada porque su `robots.txt` prohíbe la descarga automatizada. El Morrocotudo queda desactivado porque su portada muestra contenido de 2014. G5, La Tercera, T13, Cooperativa y Radio U. de Chile también quedan sin listado. El proxy del entorno devolvió 403 al comprobar la segunda página de El Mostrador, así que el listado inicial se limita a la primera. El proxy también bloqueó la comprobación de la página 2 de Arica365. Su respaldo HTML queda limitado a la primera página hasta verificar `/blog/category/arica/page/{n}/` desde el servidor de despliegue.
 
 ### Configurar y probar una fuente
 
-Crea un `FuenteListado` en Django admin o envía `POST /api/fuentes/` con el ID del medio, `tipo`, `url_listado` y `patron_articulo`. Para un listado paginado, indica un `patron_paginacion` con `{n}`. Las URLs deben pertenecer al dominio del medio y el patrón debe ser una expresión regular válida. Usa `POST /api/fuentes/<id>/probar/` para revisar la página uno. Devuelve los totales de URLs encontradas, coincidentes y nuevas, y hasta cinco ejemplos, sin crear artículos. La API de fuentes requiere permisos de staff.
+Crea un `FuenteListado` en Django admin o envía `POST /api/fuentes/` con el ID del medio, `tipo`, `url_listado` y `patron_articulo`. Para un listado paginado, indica un `patron_paginacion` con `{n}`. Las URLs deben pertenecer al dominio del medio. `patron_articulo` selecciona enlaces con una expresión regular y `patron_excluir` descarta secciones, autores o páginas aunque coincidan. `parametros_conservados` acepta nombres separados por coma y conserva solo valores numéricos. Una fuente sin valor propio usa la configuración del medio. Usa `POST /api/fuentes/<id>/probar/` para revisar la página uno. Devuelve los totales de URLs encontradas, coincidentes y nuevas, y hasta cinco ejemplos, sin crear artículos. La API de fuentes requiere permisos de staff.
 
 ### Carga histórica
 
@@ -77,6 +83,8 @@ python manage.py carga_historica --desde 2025-01-01 --hasta 2025-12-31 --medios 
 Sin `--confirmar`, el comando estima las páginas pendientes, el volumen de notas y el tiempo de espera sin contactar a los medios. Usa 50 notas por página de WordPress y 20 para HTML o RSS, con dos segundos por descarga estimada de listado o nota. La latencia de red, `robots.txt` y el análisis pueden aumentar el tiempo real.
 
 La carga se detiene cuando una página está vacía, todas sus notas son anteriores al rango o alcanza el máximo histórico de la fuente. Usa la fecha del listado, de la URL o de los metadatos de la nota. Las notas sin fecha verificable se omiten en histórico. Los comandos de ingesta imprimen el avance por página, descarga y análisis, y terminan con el resumen JSON. Repite el mismo rango para continuar desde la última página guardada. Los listados sin paginación solo ofrecen las notas de su primera página.
+
+Para el histórico de Chasquis, activa en el admin la fuente `id_secuencial` sembrada con `?id={id}` y ejecuta `carga_historica --medios chasquis.cl --desde AAAA-MM-DD --hasta AAAA-MM-DD --confirmar`. El lector parte del ID más alto de la portada y revisa hasta diez IDs por cada página de cupo histórico. Omite los 404 y se detiene tras 50 IDs seguidos sin nota o al encontrar una fecha anterior al rango. Repetir el mismo rango reanuda el recorrido desde el último ID procesado.
 
 ### Serper opcional
 

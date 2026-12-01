@@ -80,7 +80,7 @@ class MedioSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Medio
-        fields = ("id", "nombre", "dominio", "activo", "tipo", "ruta")
+        fields = ("id", "nombre", "dominio", "activo", "tipo", "ruta", "parametros_conservados")
 
 
 class Casos(generics.ListAPIView):
@@ -191,12 +191,13 @@ class FuenteListadoSerializer(serializers.ModelSerializer):
     class Meta:
         model = FuenteListado
         fields = ("id", "medio", "medio_nombre", "activa", "tipo", "url_listado", "patron_paginacion",
-                  "patron_articulo", "max_paginas_diario", "max_paginas_historico",
+                  "patron_articulo", "patron_excluir", "parametros_conservados", "max_paginas_diario", "max_paginas_historico",
                   "ultima_lectura", "ultimo_estado", "ultimo_error_detalle")
         read_only_fields = ("ultima_lectura", "ultimo_estado", "ultimo_error_detalle")
 
     def validate(self, attrs):
-        campos = ("medio", "url_listado", "patron_paginacion", "patron_articulo")
+        campos = ("medio", "tipo", "url_listado", "patron_paginacion", "patron_articulo",
+                  "patron_excluir", "parametros_conservados")
         valores = {campo: getattr(self.instance, campo) for campo in campos} if self.instance else {}
         valores.update(attrs)
         try:

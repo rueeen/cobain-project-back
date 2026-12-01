@@ -59,8 +59,12 @@ class Command(BaseCommand):
             restantes = 0 if avance.get("completo") else max(
                 0, limite_paginas(fuente, historico=True) - avance.get("pagina", 0),
             )
-            paginas_listados += restantes
-            notas += restantes * (50 if fuente.tipo == "wordpress_api" else 20)
+            if fuente.tipo == "id_secuencial":
+                notas += restantes
+                paginas_listados += int(bool(restantes and not avance.get("ancla")))
+            else:
+                paginas_listados += restantes
+                notas += restantes * (50 if fuente.tipo == "wordpress_api" else 20)
         resultado = {
             "estimacion": {"fuentes": len(fuentes), "paginas": paginas_listados,
                            "notas": notas, "segundos_pausa": (paginas_listados + notas) * 2},

@@ -1,10 +1,12 @@
 import re
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 from django.db import transaction
 from django.utils import timezone
 
 from .articulos import ErrorArticulo
+from .fuentes import url_publicable
 from .lectores import leer_pagina
 from .models import Articulo, FuenteListado
 
@@ -17,6 +19,10 @@ def fuentes_activas(dominios=None):
 
 
 def limite_paginas(fuente, historico):
+    if fuente.tipo == FuenteListado.Tipo.ID_SECUENCIAL:
+        return fuente.max_paginas_historico * 10 if historico else 0
+    if historico and not fuente.max_paginas_historico:
+        return 0
     if fuente.tipo == FuenteListado.Tipo.RSS or (
         fuente.tipo == FuenteListado.Tipo.HTML and not fuente.patron_paginacion
     ):
@@ -69,15 +75,58 @@ def fechar_notas(fuente, notas, descargador, desde, hasta, resumen, progreso=Non
     return seleccion, preextraidos, anteriores
 
 
-def guardar_avance(fuente, rango, pagina, completo):
+def guardar_avance(fuente, rango, pagina, completo, **estado):
     with transaction.atomic():
         actual = FuenteListado.objects.select_for_update().get(pk=fuente.pk)
         previo = actual.avance_historico.get(rango, {})
         if pagina >= previo.get("pagina", 0):
             actual.avance_historico[rango] = {
-                "pagina": pagina, "completo": completo or previo.get("completo", False),
+                "pagina": pagina, "completo": completo or previo.get("completo", False), **estado,
             }
             actual.save(update_fields=["avance_historico"])
+
+
+def leer_ids(descargador, fuente, resumen, desde, hasta, rango, avance, tope, procesar, progreso):
+    ancla = avance.get("ancla")
+    if ancla is None:
+        notas, _ = leer_pagina(descargador, fuente)
+        resumen["paginas_leidas"] += 1
+        ids = (parse_qs(urlsplit(url).query).get("id", ["0"])[0] for url, _ in notas)
+        ancla = max((int(identificador) for identificador in ids if identificador.isdecimal()), default=0)
+        if not ancla:
+            raise ErrorArticulo("sin_ids")
+
+    ausentes = avance.get("ausentes", 0)
+    for pagina in range(avance.get("pagina", 0) + 1, min(tope, ancla) + 1):
+        identificador = ancla - pagina + 1
+        url, _ = url_publicable(fuente.url_listado.replace("{id}", str(identificador)), fuente.parametros_url())
+        existente = Articulo.objects.filter(url=url).first()
+        fecha = existente.fecha_publicacion if existente else None
+        preextraidos = {}
+        hay_nota = True
+        if fecha is None:
+            try:
+                texto, fecha = descargador.extraer(existente or Articulo(url=url, medio=fuente.medio))
+            except ErrorArticulo as error:
+                if error.http != 404 and error.codigo != "sin_texto":
+                    guardar_avance(fuente, rango, pagina - 1, False, ancla=ancla, ausentes=ausentes)
+                    raise
+                hay_nota = False
+            else:
+                preextraidos[url] = (texto, fecha)
+        ausentes = 0 if hay_nota else ausentes + 1
+        resumen["paginas_leidas"] += 1
+        nuevos = 0
+        if fecha and desde <= fecha <= hasta:
+            nuevos, ids = guardar_notas(fuente, [(url, fecha)])
+            resumen["urls_nuevas_listados"] += nuevos
+            procesar(ids, preextraidos)
+        if progreso and (nuevos or pagina == 1 or pagina % 10 == 0):
+            progreso(f"{fuente.medio.nombre} · ID {identificador} · {nuevos} notas nuevas")
+        terminado = ausentes >= 50 or bool(fecha and fecha < desde) or pagina == min(tope, ancla)
+        guardar_avance(fuente, rango, pagina, terminado, ancla=ancla, ausentes=ausentes)
+        if terminado:
+            break
 
 
 def leer_listados(descargador, fuentes, resumen, *, desde=None, hasta=None, procesar=None, progreso=None):
@@ -94,7 +143,11 @@ def leer_listados(descargador, fuentes, resumen, *, desde=None, hasta=None, proc
         estado = "ok"
         detalle = ""
         resumen["fuentes_leidas"] += 1
+        pagina = inicio
         try:
+            if fuente.tipo == FuenteListado.Tipo.ID_SECUENCIAL:
+                leer_ids(descargador, fuente, resumen, desde, hasta, rango, avance, tope, procesar, progreso)
+                continue
             for pagina in range(inicio, tope + 1):
                 notas, _ = leer_pagina(descargador, fuente, pagina, desde=desde, hasta=hasta)
                 resumen["paginas_leidas"] += 1

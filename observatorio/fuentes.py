@@ -4,7 +4,7 @@ import socket
 import time
 import unicodedata
 from datetime import date
-from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
 import requests
@@ -30,15 +30,17 @@ def url_y_dominio(url):
     return limpia, partes.hostname.lower().rstrip(".")
 
 
-def normalizar_url(url):
+def normalizar_url(url, conservar=("p",)):
     limpia, host = url_y_dominio(url)
     partes = urlsplit(limpia)
     ruta = partes.path.rstrip("/")
     if ruta.lower().endswith(("/amp", ".amp")):
         ruta = ruta[:-4].rstrip("/")
     parametros = dict(parse_qsl(urlsplit(url).query, max_num_fields=32))
-    identificador = parametros.get("p", "")
-    query = f"p={identificador}" if identificador.isascii() and identificador.isdecimal() else ""
+    query = urlencode(sorted(
+        (clave, valor) for clave, valor in parametros.items()
+        if clave in conservar and valor.isascii() and valor.isdecimal()
+    ))
     netloc = host.removeprefix("www.")
     if ":" in netloc:
         netloc = f"[{netloc}]"
@@ -48,8 +50,8 @@ def normalizar_url(url):
     return limpia
 
 
-def url_publicable(url):
-    limpia = normalizar_url(url)
+def url_publicable(url, conservar=("p",)):
+    limpia = normalizar_url(url, conservar)
     partes = urlsplit(limpia)
     ruta = unquote(partes.path).strip("/")
     secciones_no_editoriales = {"tag", "tags", "buscar", "search", "categoria", "autor"}

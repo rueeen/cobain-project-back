@@ -398,7 +398,7 @@ class BusquedaTest(TestCase):
         self.assertTrue(anterior_simple.activa)
         self.assertEqual(anterior_simple.termino, "suicidio")
         activas = ConsultaBusqueda.objects.filter(activa=True)
-        self.assertEqual(activas.count(), 44)
+        self.assertEqual(activas.count(), 60)
         self.assertFalse(activas.filter(texto__contains=" OR ").exists())
         consulta = activas.get(termino="se quitó la vida", medio=medio)
         self.assertEqual(consulta.texto, '"se quitó la vida" Arica site:soychile.cl/arica')
@@ -689,3 +689,71 @@ class FuentesDirectasTest(TestCase):
     def test_sin_fuentes(self):
         FuenteListado.objects.update(activa=False)
         self.assertEqual(ejecutar_pipeline()["estado"], "sin_fuentes")
+
+
+@override_settings(DEIS_ACTUALIZAR_EN_PIPELINE=False, SERPER_ACTIVO=False)
+class FuentesAriquenasTest(TestCase):
+    def test_normaliza_parametros_configurados_en_orden(self):
+        url = "http://www.chasquis.cl/diario/page.php?id=24457&utm_source=test&p=9&otro=texto"
+        self.assertEqual(normalizar_url(url), "https://chasquis.cl/diario/page.php?p=9")
+        self.assertEqual(normalizar_url(url, ("p", "id", "otro")),
+                         "https://chasquis.cl/diario/page.php?id=24457&p=9")
+
+    @patch.object(Descargador, "leer")
+    def test_chasquis_separa_ids_y_elimina_tracking(self, leer):
+        fuente = FuenteListado.objects.get(medio__dominio="chasquis.cl", tipo="html")
+        leer.return_value = (200, b"""
+            <a href="/diario/page.php?id=24457&amp;utm_source=test">Una</a>
+            <a href="/diario/page.php?id=24458">Otra</a>
+            <a href="/diario/page.php?id=seccion">Seccion</a>
+            <a href="https://externo.cl/diario/page.php?id=24459">Otro medio</a>
+        """, fuente.url_listado)
+        notas, _ = leer_pagina(Descargador(), fuente)
+        self.assertEqual(notas, [
+            ("https://chasquis.cl/diario/page.php?id=24457", None),
+            ("https://chasquis.cl/diario/page.php?id=24458", None),
+        ])
+        # La descarga usa la URL canónica guardada, incluido el ID.
+        articulo = Articulo.objects.create(url=notas[0][0], medio=fuente.medio)
+        leer.return_value = (404, b"", articulo.url)
+        with self.assertRaises(ErrorArticulo):
+            Descargador().extraer(articulo)
+        leer.assert_called_with(articulo.url, fuente.medio)
+
+    @patch.object(Descargador, "leer")
+    def test_exclusiones_de_wordpress_y_fallback_html(self, leer):
+        for dominio in ("aricaldia.cl", "aricahoy.cl"):
+            with self.subTest(dominio=dominio):
+                fuente = FuenteListado.objects.get(medio__dominio=dominio)
+                leer.side_effect = [
+                    (404, b"", fuente.url_listado),
+                    (200, b"""
+                        <a href="/category/arica/">Seccion</a><a href="/page/2/">Pagina</a>
+                        <a href="/feed/">Feed</a><a href="/reapertura-cuevas-anzota/">Nota</a>
+                    """, fuente.url_listado),
+                ]
+                notas, _ = leer_pagina(Descargador(), fuente)
+                self.assertEqual(notas, [(f"https://{dominio}/reapertura-cuevas-anzota", None)])
+
+    @patch.object(Descargador, "leer")
+    @patch.object(Descargador, "extraer")
+    def test_historico_secuencial_ignora_404_sueltos_y_corta_en_50(self, extraer, leer):
+        FuenteListado.objects.update(activa=False)
+        fuente = FuenteListado.objects.get(medio__dominio="chasquis.cl", tipo="id_secuencial")
+        fuente.activa = True
+        fuente.save(update_fields=["activa"])
+        leer.return_value = (200, b'<a href="/diario/page.php?id=100">Nota</a>', "https://www.chasquis.cl/")
+        def extraer_nota(articulo):
+            if articulo.url.endswith("id=99"):
+                return "Nota regional sin coincidencia.", date(2025, 6, 1)
+            raise ErrorArticulo("http_4xx", http=404)
+
+        extraer.side_effect = extraer_nota
+        opciones = {"historico": True, "desde": date(2025, 1, 1), "hasta": date(2025, 12, 31)}
+        resumen = ejecutar_pipeline(**opciones)
+        self.assertEqual(extraer.call_count, 52)
+        self.assertTrue(extraer.call_args.args[0].url.endswith("id=49"))
+        self.assertEqual(resumen["urls_nuevas_listados"], 1)
+        self.assertEqual(resumen["errores_fuente"], 0)
+        self.assertEqual(Articulo.objects.get().url, "https://chasquis.cl/diario/page.php?id=99")
+        self.assertEqual(ejecutar_pipeline(**opciones)["paginas_leidas"], 0)

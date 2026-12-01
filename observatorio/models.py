@@ -26,6 +26,11 @@ def tramo_etario(edad):
     return "60+"
 
 
+validar_parametros = RegexValidator(
+    r"\A[a-z_]+(?:,[a-z_]+)*\Z", "Usa nombres en minúsculas separados por coma.",
+)
+
+
 class Medio(models.Model):
     class Tipo(models.TextChoices):
         LOCAL = "local"
@@ -41,6 +46,11 @@ class Medio(models.Model):
         RegexValidator(r"\A/(?!/)[^?#\s]*\Z", "Introduce una ruta que empiece por /, sin query ni fragmento.")
     ])
 
+    parametros_conservados = models.CharField(max_length=100, blank=True, validators=[validar_parametros])
+
+    def parametros_url(self):
+        return tuple(self.parametros_conservados.split(",")) if self.parametros_conservados else ("p",)
+
     def __str__(self):
         return self.nombre
 
@@ -50,6 +60,7 @@ class FuenteListado(models.Model):
         HTML = "html"
         RSS = "rss"
         WORDPRESS_API = "wordpress_api"
+        ID_SECUENCIAL = "id_secuencial"
 
     medio = models.ForeignKey(Medio, on_delete=models.CASCADE)
     activa = models.BooleanField(default=True)
@@ -57,8 +68,10 @@ class FuenteListado(models.Model):
     url_listado = models.URLField(max_length=700)
     patron_paginacion = models.CharField(max_length=700, blank=True)
     patron_articulo = models.CharField(max_length=400)
+    patron_excluir = models.CharField(max_length=400, blank=True)
+    parametros_conservados = models.CharField(max_length=100, blank=True, validators=[validar_parametros])
     max_paginas_diario = models.PositiveIntegerField(default=3, validators=[MinValueValidator(1)])
-    max_paginas_historico = models.PositiveIntegerField(default=50, validators=[MinValueValidator(1)])
+    max_paginas_historico = models.PositiveIntegerField(default=50)
     ultima_lectura = models.DateTimeField(null=True, blank=True)
     ultimo_estado = models.CharField(max_length=40, blank=True)
     ultimo_error_detalle = models.CharField(max_length=200, blank=True)
@@ -68,19 +81,33 @@ class FuenteListado(models.Model):
         from .fuentes import pertenece, url_y_dominio
 
         errores = {}
-        try:
-            re.compile(self.patron_articulo)
-        except re.error:
-            errores["patron_articulo"] = "Introduce una expresión regular válida."
+        for campo in ("patron_articulo", "patron_excluir"):
+            try:
+                re.compile(getattr(self, campo))
+            except re.error:
+                errores[campo] = "Introduce una expresión regular válida."
+        if self.parametros_conservados:
+            try:
+                validar_parametros(self.parametros_conservados)
+            except ValidationError as error:
+                errores["parametros_conservados"] = error.messages
         for campo in ("url_listado", "patron_paginacion"):
             url = getattr(self, campo)
             if campo == "patron_paginacion" and not url:
                 continue
+            marcador = None
             if campo == "patron_paginacion":
-                if "{n}" not in url or "{" in url.replace("{n}", "") or "}" in url.replace("{n}", ""):
-                    errores[campo] = "Usa {n} como marcador de página."
+                marcador = "{n}"
+            elif self.tipo == self.Tipo.ID_SECUENCIAL:
+                marcador = "{id}"
+            if marcador:
+                if marcador not in url:
+                    errores[campo] = f"Usa {marcador} como marcador."
                     continue
-                url = url.replace("{n}", "2")
+                url = url.replace(marcador, "2")
+            if "{" in url or "}" in url:
+                errores[campo] = "La URL contiene un marcador desconocido."
+                continue
             try:
                 _, host = url_y_dominio(url)
                 if self.medio_id and not pertenece(host, self.medio.dominio):
@@ -89,6 +116,11 @@ class FuenteListado(models.Model):
                 errores[campo] = "Introduce una URL HTTP o HTTPS del dominio del medio."
         if errores:
             raise ValidationError(errores)
+
+    def parametros_url(self):
+        if self.parametros_conservados:
+            return tuple(self.parametros_conservados.split(","))
+        return self.medio.parametros_url()
 
     def __str__(self):
         return self.url_listado
